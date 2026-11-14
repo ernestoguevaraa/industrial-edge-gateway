@@ -439,7 +439,8 @@ private:
     {
         throw StoreError(kind_of(code), code,
                          "message store '" + options_.path.string() + "': " + std::string{what} +
-                             ": " + (db_ != nullptr ? sqlite3_errmsg(db_.get()) : sqlite3_errstr(code)));
+                             ": " +
+                             (db_ != nullptr ? sqlite3_errmsg(db_.get()) : sqlite3_errstr(code)));
     }
 
     [[noreturn]] void incompatible(const std::string& reason) const
@@ -470,8 +471,8 @@ private:
     StatementHandle prepare(const char* sql)
     {
         sqlite3_stmt* raw = nullptr;
-        const int code = sqlite3_prepare_v3(db_.get(), sql, -1, SQLITE_PREPARE_PERSISTENT, &raw,
-                                            nullptr);
+        const int code =
+            sqlite3_prepare_v3(db_.get(), sql, -1, SQLITE_PREPARE_PERSISTENT, &raw, nullptr);
         if (code != SQLITE_OK) {
             sqlite3_finalize(raw); // no-op for the null statement a failed prepare returns
             fail(code, std::string{"cannot prepare "} + sql);
@@ -482,10 +483,9 @@ private:
     void open()
     {
         sqlite3* raw = nullptr;
-        const int code =
-            sqlite3_open_v2(options_.path.c_str(), &raw,
-                            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX,
-                            nullptr);
+        const int code = sqlite3_open_v2(
+            options_.path.c_str(), &raw,
+            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, nullptr);
         db_.reset(raw); // a handle is returned (and must be closed) even on failure
         if (code != SQLITE_OK) {
             fail(code, "cannot open");
@@ -650,8 +650,7 @@ EnqueueResult SqliteMessageStore::enqueue(std::string_view topic, std::string_vi
         std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::system_clock::now()));
 }
 
-std::vector<StoredMessage> SqliteMessageStore::peek(std::size_t max_messages,
-                                                    MessageId after) const
+std::vector<StoredMessage> SqliteMessageStore::peek(std::size_t max_messages, MessageId after) const
 {
     return impl_->peek(max_messages, after);
 }

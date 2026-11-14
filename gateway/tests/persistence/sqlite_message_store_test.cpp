@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 #include <sqlite3.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -20,7 +21,6 @@
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -89,7 +89,7 @@ public:
             throw std::runtime_error("cannot prepare " + sql);
         }
         const std::unique_ptr<sqlite3_stmt, int (*)(sqlite3_stmt*)> statement{raw,
-                                                                             sqlite3_finalize};
+                                                                              sqlite3_finalize};
         std::vector<std::vector<std::string>> result;
         while (sqlite3_step(statement.get()) == SQLITE_ROW) {
             std::vector<std::string> row;
@@ -150,10 +150,9 @@ protected:
         std::filesystem::remove_all(directory_, ignored);
     }
 
-    [[nodiscard]] MessageStoreOptions options(std::size_t max_messages = 1000,
-                                              std::uint64_t max_bytes = 1'000'000,
-                                              OverflowPolicy overflow =
-                                                  OverflowPolicy::DropOldest) const
+    [[nodiscard]] MessageStoreOptions
+    options(std::size_t max_messages = 1000, std::uint64_t max_bytes = 1'000'000,
+            OverflowPolicy overflow = OverflowPolicy::DropOldest) const
     {
         return MessageStoreOptions{.path = path(),
                                    .max_messages = max_messages,
@@ -223,7 +222,8 @@ TEST_F(SqliteMessageStoreTest, MissingDirectoryIsCannotOpen)
 {
     auto missing = options();
     missing.path = directory() / "missing" / "store.db";
-    expect_store_error([&] { const SqliteMessageStore store{missing}; }, StoreErrorKind::CannotOpen);
+    expect_store_error([&] { const SqliteMessageStore store{missing}; },
+                       StoreErrorKind::CannotOpen);
 }
 
 TEST_F(SqliteMessageStoreTest, NonDatabaseFileIsCorrupt)
@@ -282,8 +282,7 @@ TEST_F(SqliteMessageStoreTest, DamageInUnusedPagesIsDetectedAtOpen)
     file.write(huge.data(), 4);
     file.close();
 
-    expect_store_error([&] { const SqliteMessageStore store{options()}; },
-                       StoreErrorKind::Corrupt);
+    expect_store_error([&] { const SqliteMessageStore store{options()}; }, StoreErrorKind::Corrupt);
 }
 
 TEST_F(SqliteMessageStoreTest, ForeignDatabaseIsIncompatibleAndLeftUntouched)
@@ -292,10 +291,10 @@ TEST_F(SqliteMessageStoreTest, ForeignDatabaseIsIncompatibleAndLeftUntouched)
         RawDatabase db(path());
         db.exec("CREATE TABLE other (x INTEGER)");
     }
-    expect_store_error([&] { const SqliteMessageStore store{options()}; }, StoreErrorKind::Incompatible);
+    expect_store_error([&] { const SqliteMessageStore store{options()}; },
+                       StoreErrorKind::Incompatible);
     RawDatabase db(path());
-    EXPECT_EQ(db.scalar("SELECT count(*) FROM sqlite_master WHERE name = 'pending_messages'"),
-              "0");
+    EXPECT_EQ(db.scalar("SELECT count(*) FROM sqlite_master WHERE name = 'pending_messages'"), "0");
     EXPECT_EQ(db.scalar("PRAGMA journal_mode"), "delete"); // not switched to WAL either
 }
 
@@ -308,7 +307,8 @@ TEST_F(SqliteMessageStoreTest, NewerSchemaVersionIsIncompatible)
         RawDatabase db(path());
         db.exec("PRAGMA user_version = 2");
     }
-    expect_store_error([&] { const SqliteMessageStore store{options()}; }, StoreErrorKind::Incompatible);
+    expect_store_error([&] { const SqliteMessageStore store{options()}; },
+                       StoreErrorKind::Incompatible);
 }
 
 TEST_F(SqliteMessageStoreTest, SecondInstanceOnTheSameFileIsBusyUntilTheFirstCloses)
@@ -409,11 +409,11 @@ TEST_F(SqliteMessageStoreTest, RejectsInvalidTopics)
 TEST_F(SqliteMessageStoreTest, EnqueueWithoutTimestampUsesTheCurrentTime)
 {
     const auto store = open();
-    const auto before = std::chrono::time_point_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now());
+    const auto before =
+        std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::system_clock::now());
     store->enqueue("t", "x");
-    const auto after = std::chrono::time_point_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now());
+    const auto after =
+        std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::system_clock::now());
     const auto messages = store->peek(1);
     ASSERT_EQ(messages.size(), 1U);
     EXPECT_GE(messages[0].created_at, before);
@@ -531,8 +531,8 @@ TEST_F(SqliteMessageStoreTest, MessageLargerThanTheByteLimitIsRejected)
     const auto store = std::make_unique<SqliteMessageStore>(options(100, 10));
     store->enqueue("t", "keep", at_ms(1));
     const auto result = store->enqueue("t", "0123456789", at_ms(2)); // 11 bytes
-    EXPECT_EQ(result, (EnqueueResult{.status = EnqueueStatus::RejectedTooLarge, .id = 0,
-                                     .evicted = 0}));
+    EXPECT_EQ(result,
+              (EnqueueResult{.status = EnqueueStatus::RejectedTooLarge, .id = 0, .evicted = 0}));
     EXPECT_FALSE(result.stored());
     EXPECT_EQ(payloads_of(store->peek(10)), (std::vector<std::string>{"keep"}));
     EXPECT_EQ(store->stats().rejected, 1U);
@@ -559,7 +559,7 @@ TEST_F(SqliteMessageStoreTest, RejectNewAlsoAppliesTheByteLimit)
 {
     const auto store =
         std::make_unique<SqliteMessageStore>(options(100, 6, OverflowPolicy::RejectNew));
-    store->enqueue("t", "ab", at_ms(1)); // 3 bytes
+    store->enqueue("t", "ab", at_ms(1));                                          // 3 bytes
     EXPECT_EQ(store->enqueue("t", "cd", at_ms(2)).status, EnqueueStatus::Stored); // 6 bytes
     EXPECT_EQ(store->enqueue("t", "", at_ms(3)).status, EnqueueStatus::RejectedFull);
 }
