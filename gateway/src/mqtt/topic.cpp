@@ -103,6 +103,23 @@ std::string topic_prefix_error(std::string_view prefix)
     }
 }
 
+std::string topic_name_error(std::string_view topic)
+{
+    if (topic.empty()) {
+        return "topic must not be empty";
+    }
+    if (topic.size() > kMaxTopicBytes) {
+        return "topic is longer than 65535 bytes";
+    }
+    if (!is_valid_mqtt_utf8(topic)) {
+        return "topic is not valid UTF-8 (or contains NUL)";
+    }
+    if (topic.find_first_of("+#") != std::string_view::npos) {
+        return "topic " + quoted(topic) + " contains a wildcard ('+' or '#')";
+    }
+    return {};
+}
+
 Topic make_topic(std::string_view prefix, std::string_view asset, std::string_view tag)
 {
     std::string name{prefix};

@@ -1,8 +1,9 @@
-# Runbook — Industrial Edge Gateway MVP 1
+# Runbook — Industrial Edge Gateway (MVP 1–3)
 
 ## 1. Purpose
 
-This runbook describes how to build, start, verify and troubleshoot the MVP 1 environment.
+This runbook describes how to build, start, verify and troubleshoot the MVP 1 environment, the
+MVP 2 mixed demo (section 17) and store-and-forward (MVP 3, section 18).
 
 MVP 1 data path:
 
@@ -12,7 +13,8 @@ OPC UA Plant Simulator -> C++20 Gateway -> MQTT Broker
 
 The Docker Compose stack (`compose.yaml`) is a reproducible reference/demo environment:
 anonymous MQTT, no TLS, no persistence, host ports published on `127.0.0.1` only. It is not a
-hardened production deployment.
+hardened production deployment. The MVP 2 mixed demo (OPC UA + Modbus TCP) is described in
+section 17, store-and-forward (MVP 3, `compose.persistence.yaml`) in section 18.
 
 ## 2. Prerequisites
 
@@ -269,14 +271,16 @@ info    [mqtt] event=connected broker=tcp://mosquitto:1883 client_id=ieg-gateway
 info    [runtime] event=connection_state component=mqtt ... state=Connected ...
 ```
 
-While the broker is unreachable the gateway stops taking points from its in-memory queue, so the
-most recent points (up to `runtime.queue_capacity`, default 10000 telemetry points; oldest
-dropped first) are published after the reconnect. How long that bridges depends on the telemetry
-rate. This is best-effort only:
+Without persistence (the default, as in this demo) the gateway stops taking points from its
+in-memory queue while the broker is unreachable, so the most recent points (up to
+`runtime.queue_capacity`, default 10000 telemetry points; oldest dropped first) are published
+after the reconnect. How long that bridges depends on the telemetry rate. This is best-effort
+only:
 
-- MVP 1 does **not** guarantee telemetry preservation during MQTT outages.
+- Without persistence, telemetry is **not** guaranteed to survive an MQTT outage.
 - Queued points are lost if the gateway restarts; a point whose publish fails is not retried.
-- Persistent store-and-forward is planned for MVP 3.
+- For persistent store-and-forward (outages of any length within the store's limits, and
+  gateway restarts), enable `persistence` (section 18).
 
 The `event=telemetry_summary` log line reports delivered, dropped and failed counts.
 
@@ -391,6 +395,10 @@ Exit code 2 means the configuration was rejected; every problem is logged
 - duplicate asset/tag definition
 - unsupported configuration value (e.g. `mqtt.qos` other than 1)
 - invalid Modbus device or point settings (see `docs/MVP2_MODBUS_DESIGN.md`)
+- invalid `persistence` settings, or a message store that cannot be opened:
+  `problem="cannot open the message store: '<path>' (<kind>): ..."`, where `CannotOpen` means a
+  missing directory or missing permissions and `Busy` means another gateway instance holds the
+  file (section 18)
 
 Exit code 1 means a component failed to start (`event=start_failed`). Configuration failures are
 intentionally fatal.
@@ -446,6 +454,10 @@ info [opcua] event=stopped endpoint=opc.tcp://plant-simulator:4840
 info [mqtt] event=stopped broker=tcp://mosquitto:1883
 info [runtime] event=stopped delivered=... received=... queue_dropped=0 no_value=0 stopped_in_flight=0 shutdown_dropped=0
 ```
+
+With persistence (section 18), points that were not delivered within the drain timeout are
+written to the message store instead of being dropped, and `event=stopped` also reports
+`stored=`, `replayed=`, `permanent_dropped=`, `memory_only_dropped=` and `backlog_messages=`.
 
 Gateway exit codes: `0` requested shutdown, `1` start failure, `2` configuration error.
 
@@ -568,3 +580,204 @@ temperature has no gap above 5 s), a Mosquitto restart (both protocols recover) 
 shutdown with exit code 0. It prints the measured recovery times.
 
 Stop: `docker compose -f compose.mvp2.yaml down`.
+
+## 18. MVP 3 Store-and-Forward (SQLite persistence)
+
+With `persistence.enabled: true` the gateway keeps telemetry in a local SQLite file while the
+MQTT broker is unreachable, or when a publish fails in a retryable way, and publishes it later,
+oldest first, with the original payload bytes (topics, values, source and edge timestamps). The
+backlog survives gateway restarts. Delivery is at-least-once. Design and decisions:
+`docs/MVP3_STORE_AND_FORWARD_DESIGN.md`; architecture summary: `docs/ARCHITECTURE.md` §2.8.
+
+### 18.1 Enable
+
+```yaml
+persistence:
+  enabled: true
+  path: /var/lib/ieg/store.db   # the directory must exist and be writable by the gateway
+  max_messages: 100000          # oldest dropped beyond this (overflow: drop_oldest)
+  max_bytes: 67108864           # topic + payload bytes (64 MiB), not the file size
+  overflow: drop_oldest         # or reject_new: keep the backlog, refuse new messages
+  sync: full                    # or normal: fewer fsyncs (flash), may lose the last writes on power loss
+```
+
+Only `enabled` and `path` are needed; the other keys default to the values shown. The path is
+used as written (no `~` expansion); a relative path is relative to the gateway's working
+directory. The gateway does not create the directory. For a local run, for example:
+
+```bash
+mkdir -p data
+# in a copy of the configuration: persistence: {enabled: true, path: data/store.db}
+./build/gateway/gateway my-gateway.yaml
+```
+
+`configs/gateway.persistence.example.yaml` is the demo configuration with persistence; it uses
+`/var/lib/ieg/store.db`, which exists in the gateway image (owned by the `gateway` user) but not
+on a development host.
+
+### 18.2 Demo
+
+`compose.persistence.yaml` runs the MVP 1 demo with that configuration and keeps the store in
+the named volume `gateway-store`:
+
+```bash
+docker compose down                                        # if another demo is running
+docker compose -f compose.persistence.yaml up --build -d --wait
+docker compose -f compose.persistence.yaml exec mosquitto mosquitto_sub -t 'industrial/#' -v
+docker compose -f compose.persistence.yaml logs -f edge-gateway
+docker compose -f compose.persistence.yaml down            # keeps the backlog volume
+docker compose -f compose.persistence.yaml down -v         # also deletes the backlog
+```
+
+It uses the same host ports as the other demos; run one at a time. Unlike `compose.yaml` and
+`compose.mvp2.yaml`, this demo has no Compose smoke test in CI; the same behavior is covered by
+the end-to-end tests of the gateway executable (`gateway_integration_tests`,
+`GatewayEndToEnd.StoreAndForward*` and `GatewayEndToEnd.StoredBacklog*`).
+
+### 18.3 Failure test — MQTT broker outage with persistence
+
+```bash
+docker compose -f compose.persistence.yaml stop mosquitto
+sleep 30
+docker compose -f compose.persistence.yaml start mosquitto
+docker compose -f compose.persistence.yaml logs edge-gateway | grep -E 'store_|publish_'
+```
+
+Expected gateway lines (observed with the same executable against Mosquitto outside Docker;
+abbreviated, with the demo's path and settings):
+
+```text
+info    [gateway] event=store_opened path=/var/lib/ieg/store.db backlog_messages=0 backlog_bytes=0 max_messages=100000 max_bytes=67108864 overflow=drop_oldest sync=full evicted_at_open=0
+info    [runtime] event=started sources=1 ... persistence=enabled backlog_messages=0
+warning [runtime] event=publish_failed status=Timeout retry=Retryable detail="publish failed before acknowledgement; delivery outcome unknown: ..." source=live action=retry attempts=1 note="further failures are summarized"
+info    [runtime] event=store_forward_enter reason=publish_failed status=Timeout backlog_messages=0 backlog_bytes=0
+info    [runtime] event=publish_recovered failed_points=1
+info    [runtime] event=store_forward_exit replayed=72 duration_ms=16633
+```
+
+`reason=disconnected` instead of `reason=publish_failed` means that no publish was in flight when
+the connection was lost. Between enter and exit, points are written to the store in batches
+(about once per second); `event=telemetry_summary` (a debug line unless data was lost; set
+`IEG_LOG_LEVEL=debug` to see it) reports `mode=store_forward`, `stored=` and `backlog_messages=`.
+After the reconnect the subscriber receives the outage data first, oldest first, then live data.
+The message that was in flight when the connection broke may arrive twice (its outcome was
+unknown, so it was stored and sent again).
+
+### 18.4 Restart with a backlog
+
+```bash
+docker compose -f compose.persistence.yaml stop mosquitto
+sleep 20
+docker compose -f compose.persistence.yaml stop edge-gateway      # stops with a backlog
+docker compose -f compose.persistence.yaml start mosquitto
+docker compose -f compose.persistence.yaml start edge-gateway
+```
+
+The first gateway process stores what it could not deliver and reports it (observed, abbreviated):
+
+```text
+info [runtime] event=stopped delivered=127 received=152 ... shutdown_dropped=0 stored=97 replayed=72 permanent_dropped=0 memory_only_dropped=0 backlog_messages=25
+```
+
+The next process publishes that backlog before any new data:
+
+```text
+info [gateway] event=store_opened path=/var/lib/ieg/store.db backlog_messages=25 backlog_bytes=6186 ...
+info [runtime] event=store_forward_enter reason=backlog_at_startup status=none backlog_messages=25 backlog_bytes=6186
+info [runtime] event=store_forward_exit replayed=25 duration_ms=210
+```
+
+### 18.5 Sizing, durability and delivery
+
+- **Limits.** `max_messages` (default 100000) usually limits first: at N points per second the
+  default bridges about 100000 / N seconds. `max_bytes` counts topic + payload bytes (the demo's
+  messages are about 250 bytes each); the file on disk is larger (SQLite pages, write-ahead log)
+  and does not shrink when the backlog is published. Keep `max_bytes` well below the free disk
+  space: a full disk switches the gateway to memory-only (section 18.8).
+- **Overflow.** `drop_oldest` keeps the most recent data (`store_evicted` counts the loss);
+  `reject_new` keeps the oldest data and refuses new messages (`store_rejected`).
+- **`sync`.** `full` flushes every store transaction to disk (survives power loss); `normal`
+  survives a process crash but may lose the last transactions on power loss, with far fewer
+  fsyncs (flash storage). Store writes are batched either way (at most about one per second
+  during an outage).
+- **Replay speed and latency.** The backlog is published one message per broker round trip
+  (about 70 messages in 100 ms locally). While a backlog exists, new data is queued behind it, so
+  its latency grows with the backlog.
+- **At-least-once.** Duplicates are possible after a publish timeout (outcome unknown), after a
+  crash before the delivered messages were acknowledged (at most 100 messages), and for a
+  publish interrupted by shutdown. Consumers should tolerate them (e.g. de-duplicate by topic and
+  `edge_timestamp`).
+- **Shutdown.** Points that were not delivered are written to the store; writing them can make
+  the shutdown take one store transaction longer than `runtime.shutdown_drain_timeout_ms`. The
+  Compose `stop_grace_period` (15 s) covers this.
+
+### 18.6 Inspect the backlog
+
+The running gateway holds an exclusive lock on the file, so stop it first. With the `sqlite3`
+command-line tool (not part of the gateway image):
+
+```bash
+sqlite3 data/store.db "SELECT count(*), coalesce(sum(length(CAST(topic AS BLOB)) + length(payload)), 0) FROM pending_messages;"
+sqlite3 data/store.db "SELECT id, topic, attempts, datetime(created_at_ms / 1000, 'unixepoch') FROM pending_messages ORDER BY id LIMIT 10;"
+```
+
+For the demo, copy the file out of the volume while the gateway is stopped (`docker volume ls`
+shows the volume name; Compose names it `<project>_gateway-store`):
+
+```bash
+docker compose -f compose.persistence.yaml stop edge-gateway
+mkdir -p store-copy
+docker run --rm -v industrial-edge-gateway-mvp3_gateway-store:/data -v "$PWD/store-copy":/out \
+    ubuntu:24.04 cp -a /data/. /out/
+docker compose -f compose.persistence.yaml start edge-gateway
+sqlite3 store-copy/store.db "SELECT count(*) FROM pending_messages;"
+```
+
+Do not modify the table by hand while a gateway might use the file.
+
+### 18.7 Unusable, locked and quarantined store files
+
+- `event=store_quarantined path=... moved_to=<path>.quarantined-<timestamp> kind=Corrupt|Incompatible`
+  (error level) at startup: the file was not a valid message store (damaged, another
+  application's database, or written by a newer gateway version). The gateway moved it aside
+  with its `-wal`/`-journal` files and continues with an empty store; live data keeps flowing.
+  The quarantined backlog is **not** replayed automatically. After a downgrade, it can be
+  replayed by moving the file back to `path` while a gateway version that understands it is
+  stopped. Quarantined files are never deleted by the gateway; remove them when no longer needed.
+- Exit code 2 with `cannot open the message store: '<path>' (Busy)`: another gateway instance
+  uses the file. Stop it or give each instance its own `path`.
+- Exit code 2 with `(CannotOpen)`: the directory does not exist or is not writable by the gateway
+  (in a container: the mounted volume must be writable by uid 10002).
+
+### 18.8 Logs and counters
+
+| Log event | Meaning |
+|---|---|
+| `store_opened` | the store was opened; `backlog_messages` from a previous run |
+| `store_forward_enter reason=disconnected\|publish_failed\|backlog_at_startup\|store_recovered` | new points go to the store from now on |
+| `store_forward_exit replayed=N duration_ms=...` | the backlog was published; direct publishing again |
+| `publish_failed ... source=live\|store action=retry\|dropped attempts=N` | first failed publish after a success; later ones are summarized |
+| `message_dropped reason=max_attempts` | a stored message failed 10 attempts that reached the broker (e.g. the broker keeps rejecting it, or disconnects because it exceeds its maximum packet size) and was dropped |
+| `replay_paused` / `replay_resumed` | 10 consecutive permanent rejections by the broker (e.g. `0x87 Not authorized` after an ACL change): nothing more is dropped; the head message is retried every 30 s. Check the broker's authorization for the gateway's topics |
+| `store_full policy=drop_oldest` / `store_rejected` | the store reached its limits (first occurrence per outage) |
+| `store_error op=... kind=Full\|Io\|Internal ...` | a store operation failed; memory-only (MVP 2 behavior) until a retry succeeds (`store_recovered`). Check disk space and the file system |
+| `shutdown_not_stored points=N` | points that could not be stored at shutdown (store failing) |
+
+`RuntimeStats` and the summary line report `stored`, `replayed`, `store_evicted`,
+`store_rejected`, `store_errors`, `permanent_dropped`, `memory_only_dropped` (live points lost
+after a failed publish while the store was unavailable), `backlog_messages`, `backlog_bytes` and
+`mode=direct|store_forward|paused|memory_only`. The summary is a warning only when something was
+lost or the store failed; publishes that failed and are retried from the store are not losses.
+Failure counters (`publish_failed`, and in
+`RuntimeStats` `timeout`, `rejected`, ...) count attempts, not messages; `delivered` includes the
+replayed messages.
+
+### 18.9 Configuration changes with a backlog
+
+- Stored messages are published exactly as they were stored: a changed `mqtt.topic_prefix` (or a
+  new payload format after an upgrade) does not apply to the existing backlog.
+- Lower `max_messages`/`max_bytes` with `drop_oldest` trim the oldest stored messages at the next
+  start (`evicted_at_open` in `event=store_opened`); with `reject_new` the backlog is kept and new
+  messages are refused until it drains.
+- `enabled: false` leaves the file untouched; its backlog is published when persistence is
+  enabled again with the same `path`.

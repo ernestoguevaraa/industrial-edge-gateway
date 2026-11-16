@@ -5,8 +5,9 @@
 A **C++20 Industrial IoT edge gateway** that connects OPC UA servers and Modbus TCP devices to MQTT 5 using a normalized telemetry model.
 
 **Status: v0.2.0 release candidate (MVP 2)** on top of v0.1.0 (MVP 1): OPC UA and Modbus TCP
-acquisition into one MQTT pipeline. A reference implementation, not a production-ready product:
-no authentication or TLS, no persistence. See [RELEASE_NOTES_v0.2.0.md](RELEASE_NOTES_v0.2.0.md).
+acquisition into one MQTT pipeline. **MVP 3 (unreleased):** optional SQLite store-and-forward.
+A reference implementation, not a production-ready product: no authentication or TLS. See
+[RELEASE_NOTES_v0.2.0.md](RELEASE_NOTES_v0.2.0.md) and [CHANGELOG.md](CHANGELOG.md).
 
 MVP 1 demonstrates a realistic OT-to-IT data path:
 
@@ -76,7 +77,29 @@ MVP 2 adds Modbus TCP as a second acquisition protocol without changing the MQTT
 - Reconnection with bounded exponential backoff, per-source logs and diagnostics
 - Deterministic Modbus TCP simulator and a mixed Docker Compose demo (`compose.mvp2.yaml`)
 
-Still not included: Modbus RTU and writes, store-and-forward, TLS/mTLS, Sparkplug B, metrics.
+Still not included in MVP 2: Modbus RTU and writes, store-and-forward, TLS/mTLS, Sparkplug B,
+metrics.
+
+## MVP 3 (unreleased)
+
+MVP 3 adds optional store-and-forward (`persistence:` in the YAML configuration, disabled by
+default):
+
+- While the MQTT broker is unreachable, or a publish fails in a retryable way, telemetry is kept
+  in a local SQLite file and published later, oldest first, byte-identical (same topic, same JSON,
+  original timestamps); the backlog survives gateway restarts
+- At-least-once delivery: a stored message is deleted only after its PUBACK
+- Bounded by message count and bytes (drop oldest or reject new); selectable fsync level
+- Retries with backoff, an attempt cap, and a replay pause after consecutive permanent broker
+  rejections (so a broker misconfiguration cannot wipe the backlog)
+- A store error never stops the gateway (it continues without the store and retries it); an
+  unusable store file is moved aside at startup
+- New counters and log events (`stored`, `replayed`, `backlog_messages`,
+  `event=store_forward_enter` / `exit`, ...) and a Compose demo (`compose.persistence.yaml`)
+
+Without `persistence`, behavior, stats and logs are identical to MVP 2. Design:
+[docs/MVP3_STORE_AND_FORWARD_DESIGN.md](docs/MVP3_STORE_AND_FORWARD_DESIGN.md); operation:
+[docs/RUNBOOK.md](docs/RUNBOOK.md#18-mvp-3-store-and-forward-sqlite-persistence).
 
 ## Example telemetry
 
@@ -153,7 +176,25 @@ Modbus points carry `"protocol": "modbus_tcp"` and `"source_timestamp": null` (M
 sample timestamps); they are polled every second, so they arrive continuously. See
 [docs/RUNBOOK.md](docs/RUNBOOK.md#17-mvp-2-mixed-demo-opc-ua--modbus-tcp).
 
-> Both demos are development environments, **not production security configurations**:
+### MVP 3 store-and-forward demo
+
+`compose.persistence.yaml` runs the MVP 1 demo with
+[configs/gateway.persistence.example.yaml](configs/gateway.persistence.example.yaml) and keeps the
+message store in a named volume. Stop the broker to see telemetry being stored, start it again to
+see the backlog published first:
+
+```bash
+docker compose -f compose.persistence.yaml up --build -d --wait
+docker compose -f compose.persistence.yaml stop mosquitto
+sleep 30                                                # telemetry goes to the store
+docker compose -f compose.persistence.yaml start mosquitto
+docker compose -f compose.persistence.yaml logs edge-gateway | grep store_forward
+docker compose -f compose.persistence.yaml down        # add -v to delete the backlog
+```
+
+See [docs/RUNBOOK.md](docs/RUNBOOK.md#18-mvp-3-store-and-forward-sqlite-persistence).
+
+> The demos are development environments, **not production security configurations**:
 > anonymous MQTT without TLS, OPC UA with security mode None, and Modbus TCP, which is plaintext
 > and unauthenticated by design. Host ports are bound to 127.0.0.1 only.
 
@@ -163,7 +204,8 @@ docker compose down                   # stop and remove the demo
 ```
 
 The Compose stack is a reproducible reference/demo environment: anonymous MQTT, no TLS, no
-persistence, ports published on 127.0.0.1 only. It is not a hardened production deployment.
+persistence (except `compose.persistence.yaml`), ports published on 127.0.0.1 only. It is not a
+hardened production deployment.
 See [docs/RUNBOOK.md](docs/RUNBOOK.md) for verification, failure tests and troubleshooting.
 
 ## Testing
@@ -172,7 +214,8 @@ GitHub Actions builds with GCC and Clang (Debug and Release, warnings as errors)
 
 - unit tests;
 - integration tests against the real Python simulator and a real Mosquitto broker;
-- end-to-end tests of the gateway executable;
+- end-to-end tests of the gateway executable, including store-and-forward across a broker
+  outage and a gateway restart;
 - the Compose demo smoke test, which also restarts Mosquitto and the simulator and checks that
   the running gateway reconnects and resumes publishing;
 - the MVP 2 mixed Compose smoke test (`scripts/compose-mvp2-smoke-test.sh`): OPC UA and Modbus
@@ -183,9 +226,10 @@ GitHub Actions builds with GCC and Clang (Debug and Release, warnings as errors)
 
 ## Roadmap
 
-Implemented: OPC UA → MQTT (v0.1.0, MVP 1) and Modbus TCP acquisition (v0.2.0, MVP 2; see
-[CHANGELOG.md](CHANGELOG.md) and [docs/MVP2_MODBUS_DESIGN.md](docs/MVP2_MODBUS_DESIGN.md)).
-Planned, not implemented: SQLite store-and-forward (MVP 3), metrics and observability (MVP 4),
+Implemented: OPC UA → MQTT (v0.1.0, MVP 1), Modbus TCP acquisition (v0.2.0, MVP 2; see
+[docs/MVP2_MODBUS_DESIGN.md](docs/MVP2_MODBUS_DESIGN.md)) and SQLite store-and-forward (MVP 3,
+unreleased; see [docs/MVP3_STORE_AND_FORWARD_DESIGN.md](docs/MVP3_STORE_AND_FORWARD_DESIGN.md)),
+see [CHANGELOG.md](CHANGELOG.md). Planned, not implemented: metrics and observability (MVP 4),
 ISA-95 asset modeling, TLS/mTLS and Sparkplug B. See
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#8-planned-evolution-not-implemented).
 
@@ -202,7 +246,11 @@ ISA-95 asset modeling, TLS/mTLS and Sparkplug B. See
 See:
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- [docs/RUNBOOK.md](docs/RUNBOOK.md) (demo operation, smoke test, troubleshooting)
+- [docs/RUNBOOK.md](docs/RUNBOOK.md) (demo operation, smoke test, troubleshooting,
+  store-and-forward)
+- [docs/MVP3_STORE_AND_FORWARD_DESIGN.md](docs/MVP3_STORE_AND_FORWARD_DESIGN.md) (MVP 3 design and
+  decisions)
+- [docs/DEV_ENVIRONMENT.md](docs/DEV_ENVIRONMENT.md) (building without root or GitHub access)
 - [docs/ISSUES.md](docs/ISSUES.md) (MVP 1 backlog and status)
 - [docs/adr/](docs/adr/) (architecture decision records)
 - [CHANGELOG.md](CHANGELOG.md)

@@ -73,11 +73,19 @@ struct StoredMessage
     std::string topic;
     // Opaque bytes, returned exactly as stored (may be empty or contain NUL bytes).
     std::string payload;
-    StoreTimestamp created_at{};
+    StoreTimestamp created_at;
     // Number of record_attempt() calls for this message; persisted across restarts.
     std::int64_t attempts{};
 
     friend bool operator==(const StoredMessage&, const StoredMessage&) = default;
+};
+
+// One message for enqueue_batch(). The views must stay valid for the duration of the call.
+struct NewMessage
+{
+    std::string_view topic;
+    std::string_view payload;
+    StoreTimestamp created_at;
 };
 
 enum class EnqueueStatus : std::uint8_t
@@ -163,6 +171,54 @@ private:
     int native_code_;
 };
 
+// The store operations the gateway runtime uses, so that tests can substitute failing or
+// recording stores. SqliteMessageStore is the implementation.
+class IMessageStore
+{
+public:
+    IMessageStore() = default;
+    virtual ~IMessageStore() = default;
+
+    IMessageStore(const IMessageStore&) = delete;
+    IMessageStore& operator=(const IMessageStore&) = delete;
+    IMessageStore(IMessageStore&&) = delete;
+    IMessageStore& operator=(IMessageStore&&) = delete;
+
+    // Appends one message (atomically together with any eviction). Policy outcomes are reported
+    // in the result, never thrown. Throws std::invalid_argument for an empty topic or a topic
+    // containing NUL, StoreError if the write fails.
+    virtual EnqueueResult enqueue(std::string_view topic, std::string_view payload,
+                                  StoreTimestamp created_at) = 0;
+
+    // Appends `messages` in order in ONE transaction. Each message's outcome is exactly what the
+    // same sequence of enqueue() calls would report: the limits and the overflow policy apply
+    // message by message, so under DropOldest a later message may evict an earlier one of the
+    // same batch, and under RejectNew messages are refused once the store is full. Returns one
+    // result per message, in order; empty input does nothing.
+    // All or nothing: if the write fails (StoreError) nothing is stored and no counter changes.
+    // Throws std::invalid_argument, before anything is written, if any topic is empty or
+    // contains NUL.
+    virtual std::vector<EnqueueResult> enqueue_batch(std::span<const NewMessage> messages) = 0;
+
+    // Up to max_messages of the oldest stored messages with an id greater than `after`, in FIFO
+    // order, without removing them. `after` lets a caller read the next batch while earlier
+    // messages are still awaiting acknowledge(). Empty if there are none.
+    [[nodiscard]] virtual std::vector<StoredMessage> peek(std::size_t max_messages,
+                                                          MessageId after = 0) const = 0;
+
+    // Deletes the given messages (delivery confirmed, or deliberately discarded) in one
+    // transaction and returns how many existed. Unknown or already acknowledged ids are ignored,
+    // so acknowledging twice is harmless.
+    virtual std::size_t acknowledge(std::span<const MessageId> ids) = 0;
+
+    // Increments `attempts` of the given messages (e.g. after a failed publish) in one
+    // transaction and returns how many existed. Unknown ids are ignored.
+    virtual std::size_t record_attempt(std::span<const MessageId> ids) = 0;
+
+    [[nodiscard]] virtual std::size_t size() const = 0;
+    [[nodiscard]] virtual StoreStats stats() const = 0;
+};
+
 // SQLite-backed message store. Schema (user_version 1):
 //
 //   CREATE TABLE pending_messages (
@@ -182,53 +238,52 @@ private:
 // Threading: every member function is thread-safe (one internal mutex). Each call blocks on disk
 // I/O (with SyncMode::Full including an fsync per modifying call), so do not call it from
 // latency-sensitive adapter callbacks.
-class SqliteMessageStore
+class SqliteMessageStore final : public IMessageStore
 {
 public:
     // Throws std::invalid_argument for an empty path or a zero limit, StoreError if the file
     // cannot be opened, recovered or initialized.
     explicit SqliteMessageStore(MessageStoreOptions options);
     // Closes the database; a clean close also checkpoints and removes the write-ahead log.
-    ~SqliteMessageStore();
+    ~SqliteMessageStore() override;
 
     SqliteMessageStore(const SqliteMessageStore&) = delete;
     SqliteMessageStore& operator=(const SqliteMessageStore&) = delete;
     SqliteMessageStore(SqliteMessageStore&&) = delete;
     SqliteMessageStore& operator=(SqliteMessageStore&&) = delete;
 
-    // Appends one message (atomically together with any eviction). Policy outcomes are reported
-    // in the result, never thrown. Throws std::invalid_argument for an empty topic or a topic
-    // containing NUL, StoreError if the write fails.
+    // IMessageStore (see there for the contracts).
     EnqueueResult enqueue(std::string_view topic, std::string_view payload,
-                          StoreTimestamp created_at);
-    // As above, with created_at = the current system time.
-    EnqueueResult enqueue(std::string_view topic, std::string_view payload);
-
-    // Up to max_messages of the oldest stored messages with an id greater than `after`, in FIFO
-    // order, without removing them. `after` lets a caller read the next batch while earlier
-    // messages are still awaiting acknowledge(). Empty if there are none.
+                          StoreTimestamp created_at) override;
+    std::vector<EnqueueResult> enqueue_batch(std::span<const NewMessage> messages) override;
     [[nodiscard]] std::vector<StoredMessage> peek(std::size_t max_messages,
-                                                  MessageId after = 0) const;
+                                                  MessageId after = 0) const override;
+    std::size_t acknowledge(std::span<const MessageId> ids) override;
+    std::size_t record_attempt(std::span<const MessageId> ids) override;
+    [[nodiscard]] std::size_t size() const override;
+    [[nodiscard]] StoreStats stats() const override;
 
-    // Deletes the given messages (delivery confirmed, or deliberately discarded) in one
-    // transaction and returns how many existed. Unknown or already acknowledged ids are ignored,
-    // so acknowledging twice is harmless.
-    std::size_t acknowledge(std::span<const MessageId> ids);
+    // Conveniences: enqueue with created_at = the current system time; single ids.
+    EnqueueResult enqueue(std::string_view topic, std::string_view payload);
     std::size_t acknowledge(MessageId id);
-
-    // Increments `attempts` of the given messages (e.g. after a failed publish) in one
-    // transaction and returns how many existed. Unknown ids are ignored.
-    std::size_t record_attempt(std::span<const MessageId> ids);
     std::size_t record_attempt(MessageId id);
-
-    [[nodiscard]] std::size_t size() const;
     [[nodiscard]] bool empty() const;
-    [[nodiscard]] StoreStats stats() const;
     [[nodiscard]] const MessageStoreOptions& options() const noexcept;
 
 private:
     class Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+// Moves an unusable store file aside (typically after StoreErrorKind::Corrupt or Incompatible), so
+// that a new store can be created at `path`: renames `path` to
+// `<path>.quarantined-<UTC yyyymmddThhmmssZ>` (with `-2`, `-3`, ... appended if that name exists)
+// and SQLite's companion files `<path>-wal`, `<path>-journal` and `<path>-shm`, where present, to
+// the new name plus the same suffix, so the quarantined database can still be opened with its
+// log. Deletes nothing. Returns the new path of the database file. Throws
+// std::filesystem::filesystem_error if `path` does not exist or a rename fails. Never use it on a
+// file that a store instance (in any process) has open: a Busy error must not be quarantined.
+[[nodiscard]] std::filesystem::path
+quarantine_store_file(const std::filesystem::path& path, std::chrono::system_clock::time_point now);
 
 } // namespace ieg::persistence

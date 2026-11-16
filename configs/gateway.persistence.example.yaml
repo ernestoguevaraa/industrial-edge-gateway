@@ -1,0 +1,53 @@
+# MVP 3 demo configuration: configs/gateway.example.yaml plus store-and-forward.
+# While the MQTT broker is unreachable, telemetry is written to a local SQLite file and published
+# later, oldest first, also after a gateway restart (docs/MVP3_STORE_AND_FORWARD_DESIGN.md).
+# Used by compose.persistence.yaml, which mounts a named volume at /var/lib/ieg. The directory
+# must exist and be writable by the gateway; for a local run, change `path`.
+opcua:
+  endpoint: "opc.tcp://plant-simulator:4840"
+  subscription_interval_ms: 1000
+
+mqtt:
+  host: "mosquitto"
+  port: 1883
+  qos: 1
+  topic_prefix: "industrial"
+  # Stable gateway identity towards the broker. If omitted, a development fallback
+  # ("ieg-gateway-<hostname>") is used, which changes when the container is recreated.
+  client_id: "ieg-gateway-01"
+
+assets:
+  - asset: "site01.line01.press01"
+    nodes:
+      - node_id: "ns=2;s=Line01.Press01.State"
+        tag: "state"
+        unit: ""
+      - node_id: "ns=2;s=Line01.Press01.Pressure"
+        tag: "pressure"
+        unit: "bar"
+      - node_id: "ns=2;s=Line01.Press01.CycleTime"
+        tag: "cycle_time"
+        unit: "s"
+      - node_id: "ns=2;s=Line01.Press01.ProductionCount"
+        tag: "production_count"
+        unit: "units"
+
+  - asset: "site01.line01.oven01"
+    nodes:
+      - node_id: "ns=2;s=Line01.Oven01.State"
+        tag: "state"
+        unit: ""
+      - node_id: "ns=2;s=Line01.Oven01.Temperature"
+        tag: "temperature"
+        unit: "degC"
+      - node_id: "ns=2;s=Line01.Oven01.ProductionCount"
+        tag: "production_count"
+        unit: "units"
+
+persistence:
+  enabled: true
+  path: "/var/lib/ieg/store.db" # the parent directory must exist
+  max_messages: 100000          # stored messages; the oldest are dropped beyond this
+  max_bytes: 67108864           # topic + payload bytes (64 MiB), not the file size
+  overflow: drop_oldest         # drop_oldest | reject_new
+  sync: full                    # full (survives power loss) | normal (fewer fsyncs, flash)

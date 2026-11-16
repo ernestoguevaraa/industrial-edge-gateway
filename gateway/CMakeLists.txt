@@ -72,7 +72,7 @@ target_link_libraries(gateway_mqtt PUBLIC gateway_output_api PRIVATE eclipse-pah
 gateway_set_warnings(gateway_mqtt)
 
 # Persistent store-and-forward message store (SQLite). The public header is SDK-neutral and SQLite
-# is linked PRIVATE so it cannot leak into dependants. Not yet wired into the runtime.
+# is linked PRIVATE so it cannot leak into dependants.
 add_library(gateway_persistence STATIC src/persistence/sqlite_message_store.cpp)
 target_include_directories(gateway_persistence PUBLIC include)
 target_link_libraries(gateway_persistence PRIVATE SQLite::SQLite3)
@@ -83,15 +83,16 @@ add_library(gateway_core INTERFACE)
 target_include_directories(gateway_core INTERFACE include)
 target_link_libraries(gateway_core INTERFACE gateway_domain)
 
-# Gateway runtime: wires configuration, the acquisition sources, the queue and the MQTT publisher.
-# Its public interface is SDK- and protocol-neutral; the OPC UA and Modbus TCP sources are private
-# wiring of make_gateway_runtime().
-add_library(gateway_runtime STATIC src/runtime/gateway_runtime.cpp src/runtime/runtime_factory.cpp
-                                   src/runtime/telemetry_mapping.cpp)
+# Gateway runtime: wires configuration, the acquisition sources, the queue, the optional message
+# store (store-and-forward) and the MQTT publisher. Its public interface is SDK- and
+# protocol-neutral; the OPC UA and Modbus TCP sources are private wiring of make_gateway_runtime().
+add_library(
+  gateway_runtime STATIC src/runtime/gateway_runtime.cpp src/runtime/runtime_factory.cpp
+                         src/runtime/store_forward_consumer.cpp src/runtime/telemetry_mapping.cpp)
 target_include_directories(gateway_runtime PRIVATE src)
 target_link_libraries(
   gateway_runtime
-  PUBLIC gateway_config gateway_core gateway_acquisition_api gateway_output_api
+  PUBLIC gateway_config gateway_core gateway_acquisition_api gateway_output_api gateway_persistence
   PRIVATE gateway_acquisition_opcua gateway_modbus_source gateway_mqtt gateway_opcua_open62541 spdlog::spdlog)
 gateway_set_warnings(gateway_runtime)
 

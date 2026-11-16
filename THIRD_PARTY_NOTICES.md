@@ -13,7 +13,7 @@ informational and not legal advice; the license texts distributed with each comp
 | [nlohmann/json](https://github.com/nlohmann/json) | 3.11.3 | JSON payload serialization | MIT |
 | [Mbed TLS](https://github.com/Mbed-TLS/mbedtls) | 2.28.x (Ubuntu 24.04 package, 2.28.8) | Required by the open62541 amalgamation; dynamically linked system library | Apache-2.0 OR GPL-2.0-or-later |
 | [libmodbus](https://github.com/stephane/libmodbus) | 3.1.10 (Ubuntu 24.04 package, 3.1.10-1ubuntu1) | Modbus TCP client of the gateway's Modbus sources (client API only); dynamically linked system library | LGPL-2.1-or-later |
-| [SQLite](https://sqlite.org) | ≥ 3.35 (Ubuntu 24.04 package, 3.45.1) | Persistent store-and-forward message store (`gateway_persistence`); dynamically linked system library | Public domain |
+| [SQLite](https://sqlite.org) | ≥ 3.35 (Ubuntu 24.04 package, 3.45.1) | Persistent store-and-forward message store (`gateway_persistence`), linked into the gateway executable; dynamically linked system library (the gateway image installs `libsqlite3-0`) | Public domain |
 | [GoogleTest / GoogleMock](https://github.com/google/googletest) | 1.15.2 | Unit and integration tests only; not part of the gateway executable | BSD-3-Clause |
 | [asyncua](https://github.com/FreeOpcUa/opcua-asyncio) | 1.1.8 | OPC UA server of the Python plant simulator | LGPL-3.0-or-later |
 | [Eclipse Mosquitto](https://github.com/eclipse-mosquitto/mosquitto) | 2.0.22 (`eclipse-mosquitto` image in the Compose demo); Ubuntu package for integration tests | MQTT broker for the demo and the integration tests; not part of the gateway | EPL-2.0 / EDL-1.0 (dual) |

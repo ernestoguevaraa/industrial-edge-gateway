@@ -6,13 +6,17 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <format>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -250,54 +254,51 @@ public:
     EnqueueResult enqueue(std::string_view topic, std::string_view payload,
                           StoreTimestamp created_at)
     {
-        if (topic.empty()) {
-            throw std::invalid_argument("message store: topic must not be empty");
-        }
-        if (topic.find('\0') != std::string_view::npos) {
-            throw std::invalid_argument("message store: topic must not contain NUL");
-        }
-        const std::uint64_t size = topic.size() + payload.size();
-
+        validate_topic(topic);
         const std::lock_guard lock(mutex_);
-        if (size > options_.max_bytes) {
-            ++rejected_;
-            return EnqueueResult{.status = EnqueueStatus::RejectedTooLarge, .id = 0, .evicted = 0};
+        Totals totals = current_totals();
+        const Admission admission = admit(message_size(topic, payload), totals);
+        if (!admission.accepted()) {
+            ++rejected_; // no transaction for a refused message
+            return admission.rejection();
         }
-        const std::size_t excess_messages =
-            count_ >= options_.max_messages ? count_ + 1 - options_.max_messages : 0;
-        const std::uint64_t excess_bytes =
-            bytes_ + size > options_.max_bytes ? bytes_ + size - options_.max_bytes : 0;
-        const bool full = excess_messages > 0 || excess_bytes > 0;
-        if (full && options_.overflow == OverflowPolicy::RejectNew) {
-            ++rejected_;
-            return EnqueueResult{.status = EnqueueStatus::RejectedFull, .id = 0, .evicted = 0};
-        }
-
         Transaction transaction(*this);
-        Eviction eviction;
-        if (full) {
-            eviction = evict_oldest(excess_messages, excess_bytes);
-        }
-        MessageId id = 0;
-        {
-            StatementUse insert(db_.get(), insert_.get());
-            insert.bind_text(1, topic);
-            insert.bind_blob(2, payload);
-            insert.bind(3, created_at.time_since_epoch().count());
-            insert.step();
-            id = sqlite3_last_insert_rowid(db_.get());
-        }
+        const EnqueueResult result = append(topic, payload, created_at, admission, totals);
         transaction.commit();
+        apply(totals); // counters change only after a successful commit
+        return result;
+    }
 
-        // Counters change only after a successful commit.
-        count_ = count_ - eviction.messages + 1;
-        bytes_ = bytes_ - eviction.bytes + size;
-        ++enqueued_;
-        evicted_ += eviction.messages;
-        return EnqueueResult{.status = eviction.messages > 0 ? EnqueueStatus::StoredEvictedOldest
-                                                             : EnqueueStatus::Stored,
-                             .id = id,
-                             .evicted = eviction.messages};
+    std::vector<EnqueueResult> enqueue_batch(std::span<const NewMessage> messages)
+    {
+        for (const auto& message : messages) {
+            validate_topic(message.topic); // every topic before anything is written
+        }
+        std::vector<EnqueueResult> results;
+        results.reserve(messages.size());
+        const std::lock_guard lock(mutex_);
+        Totals totals = current_totals();
+        // Begun at the first message that is written, so a batch that is refused entirely (or
+        // is empty) touches no file.
+        std::optional<Transaction> transaction;
+        for (const auto& message : messages) {
+            const Admission admission = admit(message_size(message.topic, message.payload), totals);
+            if (!admission.accepted()) {
+                ++totals.rejected;
+                results.push_back(admission.rejection());
+                continue;
+            }
+            if (!transaction) {
+                transaction.emplace(*this);
+            }
+            results.push_back(
+                append(message.topic, message.payload, message.created_at, admission, totals));
+        }
+        if (transaction) {
+            transaction->commit();
+        }
+        apply(totals);
+        return results;
     }
 
     std::vector<StoredMessage> peek(std::size_t max_messages, MessageId after)
@@ -391,6 +392,116 @@ private:
         std::size_t messages{};
         std::uint64_t bytes{};
     };
+
+    // The counters an enqueue changes, updated tentatively while a transaction is open and
+    // applied to the members only after it committed.
+    struct Totals
+    {
+        std::size_t count{};
+        std::uint64_t bytes{};
+        std::uint64_t enqueued{};
+        std::uint64_t evicted{};
+        std::uint64_t rejected{};
+    };
+
+    // What the limits and the overflow policy decide for one new message; no I/O.
+    struct Admission
+    {
+        EnqueueStatus refused{EnqueueStatus::Stored}; // Stored = accepted
+        std::size_t excess_messages{};                // to evict first (DropOldest)
+        std::uint64_t excess_bytes{};
+        std::uint64_t size{};
+
+        [[nodiscard]] bool accepted() const noexcept { return refused == EnqueueStatus::Stored; }
+        [[nodiscard]] EnqueueResult rejection() const noexcept
+        {
+            return EnqueueResult{.status = refused, .id = 0, .evicted = 0};
+        }
+    };
+
+    static void validate_topic(std::string_view topic)
+    {
+        if (topic.empty()) {
+            throw std::invalid_argument("message store: topic must not be empty");
+        }
+        if (topic.find('\0') != std::string_view::npos) {
+            throw std::invalid_argument("message store: topic must not contain NUL");
+        }
+    }
+
+    static std::uint64_t message_size(std::string_view topic, std::string_view payload) noexcept
+    {
+        return std::uint64_t{topic.size()} + std::uint64_t{payload.size()};
+    }
+
+    // Requires mutex_.
+    [[nodiscard]] Totals current_totals() const noexcept
+    {
+        return Totals{.count = count_,
+                      .bytes = bytes_,
+                      .enqueued = enqueued_,
+                      .evicted = evicted_,
+                      .rejected = rejected_};
+    }
+
+    // Requires mutex_.
+    void apply(const Totals& totals) noexcept
+    {
+        count_ = totals.count;
+        bytes_ = totals.bytes;
+        enqueued_ = totals.enqueued;
+        evicted_ = totals.evicted;
+        rejected_ = totals.rejected;
+    }
+
+    [[nodiscard]] Admission admit(std::uint64_t size, const Totals& totals) const noexcept
+    {
+        Admission admission{.refused = EnqueueStatus::Stored,
+                            .excess_messages = 0,
+                            .excess_bytes = 0,
+                            .size = size};
+        if (size > options_.max_bytes) {
+            admission.refused = EnqueueStatus::RejectedTooLarge;
+            return admission;
+        }
+        admission.excess_messages =
+            totals.count >= options_.max_messages ? totals.count + 1 - options_.max_messages : 0;
+        admission.excess_bytes =
+            totals.bytes + size > options_.max_bytes ? totals.bytes + size - options_.max_bytes : 0;
+        const bool full = admission.excess_messages > 0 || admission.excess_bytes > 0;
+        if (full && options_.overflow == OverflowPolicy::RejectNew) {
+            admission.refused = EnqueueStatus::RejectedFull;
+        }
+        return admission;
+    }
+
+    // Evicts as admitted, then inserts. Requires mutex_ and an open transaction; updates
+    // `totals` (tentative until the caller commits).
+    EnqueueResult append(std::string_view topic, std::string_view payload,
+                         StoreTimestamp created_at, const Admission& admission, Totals& totals)
+    {
+        Eviction eviction;
+        if (admission.excess_messages > 0 || admission.excess_bytes > 0) {
+            eviction = evict_oldest(admission.excess_messages, admission.excess_bytes);
+        }
+        MessageId id = 0;
+        {
+            StatementUse insert(db_.get(), insert_.get());
+            insert.bind_text(1, topic);
+            insert.bind_blob(2, payload);
+            insert.bind(3, created_at.time_since_epoch().count());
+            insert.step();
+            id = sqlite3_last_insert_rowid(db_.get());
+        }
+        totals.count = totals.count - eviction.messages + 1;
+        totals.bytes = totals.bytes - eviction.bytes + admission.size;
+        ++totals.enqueued;
+        totals.evicted += eviction.messages;
+        return EnqueueResult{.status = eviction.messages > 0 ? EnqueueStatus::StoredEvictedOldest
+                                                             : EnqueueStatus::Stored,
+                             .id = id,
+                             .evicted = eviction.messages};
+    }
 
     // BEGIN IMMEDIATE on construction; rolls back on destruction unless committed.
     class Transaction
@@ -650,6 +761,11 @@ EnqueueResult SqliteMessageStore::enqueue(std::string_view topic, std::string_vi
         std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::system_clock::now()));
 }
 
+std::vector<EnqueueResult> SqliteMessageStore::enqueue_batch(std::span<const NewMessage> messages)
+{
+    return impl_->enqueue_batch(messages);
+}
+
 std::vector<StoredMessage> SqliteMessageStore::peek(std::size_t max_messages, MessageId after) const
 {
     return impl_->peek(max_messages, after);
@@ -693,6 +809,32 @@ StoreStats SqliteMessageStore::stats() const
 const MessageStoreOptions& SqliteMessageStore::options() const noexcept
 {
     return impl_->options();
+}
+
+std::filesystem::path quarantine_store_file(const std::filesystem::path& path,
+                                            std::chrono::system_clock::time_point now)
+{
+    namespace fs = std::filesystem;
+    if (!fs::exists(path)) {
+        throw fs::filesystem_error("message store to quarantine does not exist", path,
+                                   std::make_error_code(std::errc::no_such_file_or_directory));
+    }
+    const std::string stamp =
+        std::format("{:%Y%m%dT%H%M%SZ}", std::chrono::floor<std::chrono::seconds>(now));
+    fs::path target = path.string() + ".quarantined-" + stamp;
+    for (int n = 2; fs::exists(target) || fs::exists(target.string() + "-wal"); ++n) {
+        target = path.string() + ".quarantined-" + stamp + "-" + std::to_string(n);
+    }
+    // The log files first: if renaming the database itself fails, a later open still finds it
+    // unchanged (a missing log only loses what it held for a file that is unusable anyway).
+    for (const char* suffix : {"-wal", "-journal", "-shm"}) {
+        const fs::path companion = path.string() + suffix;
+        if (fs::exists(companion)) {
+            fs::rename(companion, target.string() + suffix);
+        }
+    }
+    fs::rename(path, target);
+    return target;
 }
 
 } // namespace ieg::persistence

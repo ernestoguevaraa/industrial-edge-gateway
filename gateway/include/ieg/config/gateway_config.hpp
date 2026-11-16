@@ -46,6 +46,44 @@ struct RuntimeConfig
     std::chrono::milliseconds shutdown_drain_timeout{3000};
 };
 
+// ---- Persistence (store-and-forward, MVP 3) ----------------------------------------------------
+
+// What the message store does when a new message would exceed max_messages or max_bytes.
+enum class StoreOverflow : std::uint8_t
+{
+    // Delete the oldest stored messages until the new one fits (keep the most recent data).
+    DropOldest,
+    // Keep the stored messages and refuse the new one.
+    RejectNew
+};
+
+// SQLite `synchronous` level of the message store (the journal is always WAL).
+enum class StoreSync : std::uint8_t
+{
+    // Every committed write is flushed to stable storage: survives a power loss.
+    Full,
+    // Survives a process crash; the most recent writes may be lost on a power loss. Fewer fsyncs.
+    Normal
+};
+
+// Optional "persistence" section; members keep these defaults when it is absent. Disabled by
+// default: no store file is created and the gateway behaves as without store-and-forward. The
+// defaults equal those of persistence::MessageStoreOptions.
+struct PersistenceConfig
+{
+    bool enabled{false};
+    // Message store file (SQLite). Required when enabled; kept verbatim, so a relative path is
+    // relative to the gateway's working directory. The parent directory must exist.
+    std::string path;
+    std::size_t max_messages{100'000};
+    // Topic + payload bytes of the stored messages (not the size of the file on disk).
+    std::uint64_t max_bytes{std::uint64_t{64} * 1024 * 1024};
+    StoreOverflow overflow{StoreOverflow::DropOldest};
+    StoreSync sync{StoreSync::Full};
+
+    friend bool operator==(const PersistenceConfig&, const PersistenceConfig&) = default;
+};
+
 struct NodeConfig
 {
     std::string node_id;
@@ -167,6 +205,7 @@ struct GatewayConfig
     std::optional<OpcUaConfig> opcua;
     MqttConfig mqtt;
     RuntimeConfig runtime;
+    PersistenceConfig persistence;
     // OPC UA nodes grouped by asset; non-empty exactly when opcua is present.
     std::vector<AssetConfig> assets;
     ModbusConfig modbus;

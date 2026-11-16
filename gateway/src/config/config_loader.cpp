@@ -146,6 +146,21 @@ constexpr std::array<EnumName<ModbusWordOrder>, 2> kModbusWordOrders{{
     {"low_word_first", ModbusWordOrder::LowWordFirst},
 }};
 
+constexpr std::array<EnumName<StoreOverflow>, 2> kStoreOverflows{{
+    {"drop_oldest", StoreOverflow::DropOldest},
+    {"reject_new", StoreOverflow::RejectNew},
+}};
+
+constexpr std::array<EnumName<StoreSync>, 2> kStoreSyncModes{{
+    {"full", StoreSync::Full},
+    {"normal", StoreSync::Normal},
+}};
+
+// persistence.max_bytes limits: at least one small message, at most 1 TiB.
+constexpr std::int64_t kMinStoreBytes = 1024;
+constexpr std::int64_t kMaxStoreBytes = std::int64_t{1} << 40;
+constexpr std::int64_t kMaxStoreMessages = 100'000'000;
+
 template <typename Enum, std::size_t N>
 std::string_view name_of(const std::array<EnumName<Enum>, N>& names, Enum value)
 {
@@ -332,6 +347,38 @@ private:
         return value;
     }
 
+    // Unquoted YAML boolean: true/True/TRUE or false/False/FALSE (the YAML 1.2 core schema).
+    // YAML 1.1 words such as yes/no/on/off and quoted strings are rejected, so nothing is
+    // interpreted silently.
+    std::optional<bool> read_bool(const YAML::Node& map, std::string_view key,
+                                  std::string_view path, bool required = true)
+    {
+        const auto node = field(map, key, path, required);
+        if (!node) {
+            return std::nullopt;
+        }
+        const auto key_path = child_path(path, key);
+        if (!node->IsScalar()) {
+            add_error(node->Mark(), key_path,
+                      std::format("expected true or false, got {}", kind_of(*node)));
+            return std::nullopt;
+        }
+        const std::string& text = node->Scalar();
+        if (node->Tag() == "!") {
+            add_error(node->Mark(), key_path,
+                      std::format("expected true or false, got quoted string \"{}\"", text));
+            return std::nullopt;
+        }
+        if (text == "true" || text == "True" || text == "TRUE") {
+            return true;
+        }
+        if (text == "false" || text == "False" || text == "FALSE") {
+            return false;
+        }
+        add_error(node->Mark(), key_path, std::format("expected true or false, got '{}'", text));
+        return std::nullopt;
+    }
+
     template <typename Key>
     void check_unique(std::map<Key, FirstSeen>& seen, Key key, const std::string& path,
                       const YAML::Mark& mark, std::string_view problem)
@@ -452,7 +499,7 @@ private:
         if (!expect_map(root, "")) {
             return config;
         }
-        check_keys(root, "", {"opcua", "mqtt", "runtime", "assets", "modbus"});
+        check_keys(root, "", {"opcua", "mqtt", "runtime", "persistence", "assets", "modbus"});
 
         const auto opcua = field(root, "opcua", "", false);
         if (opcua) {
@@ -463,6 +510,9 @@ private:
         }
         if (const auto runtime = field(root, "runtime", "", false)) {
             config.runtime = parse_runtime(*runtime);
+        }
+        if (const auto persistence = field(root, "persistence", "", false)) {
+            config.persistence = parse_persistence(*persistence);
         }
         const auto assets = field(root, "assets", "", false);
         if (assets) {
@@ -574,6 +624,54 @@ private:
             runtime.shutdown_drain_timeout = std::chrono::milliseconds{*drain};
         }
         return runtime;
+    }
+
+    // Every key is validated even when enabled is false, so typos are caught; path is required
+    // only when enabled. No filesystem access: the runtime opens the store.
+    PersistenceConfig parse_persistence(const YAML::Node& node)
+    {
+        constexpr std::string_view path = "persistence";
+        PersistenceConfig persistence;
+        if (!expect_map(node, path)) {
+            return persistence;
+        }
+        check_keys(node, path,
+                   {"enabled", "path", "max_messages", "max_bytes", "overflow", "sync"});
+
+        if (const auto enabled = read_bool(node, "enabled", path, false)) {
+            persistence.enabled = *enabled;
+        }
+        if (persistence.enabled && !node["path"].IsDefined()) {
+            add_error(node.Mark(), path,
+                      "missing required key 'path' (required when 'enabled' is true)");
+        }
+        if (const auto file = read_string(node, "path", path, false)) {
+            if (file->value.empty()) {
+                add_error(file->mark, "persistence.path", "must not be empty");
+            } else if (file->value.find('\0') != std::string::npos) {
+                add_error(file->mark, "persistence.path", "must not contain NUL characters");
+            }
+            persistence.path = file->value;
+        }
+        if (const auto messages = read_integer(
+                node, "max_messages", path, 1, kMaxStoreMessages,
+                std::format("an integer between 1 and {}", kMaxStoreMessages), false)) {
+            persistence.max_messages = static_cast<std::size_t>(*messages);
+        }
+        if (const auto bytes =
+                read_integer(node, "max_bytes", path, kMinStoreBytes, kMaxStoreBytes,
+                             std::format("an integer between {} and {} (1 KiB to 1 TiB)",
+                                         kMinStoreBytes, kMaxStoreBytes),
+                             false)) {
+            persistence.max_bytes = static_cast<std::uint64_t>(*bytes);
+        }
+        if (const auto overflow = read_enum(node, "overflow", path, kStoreOverflows, false)) {
+            persistence.overflow = overflow->value;
+        }
+        if (const auto sync = read_enum(node, "sync", path, kStoreSyncModes, false)) {
+            persistence.sync = sync->value;
+        }
+        return persistence;
     }
 
     std::vector<AssetConfig> parse_assets(const YAML::Node& node)

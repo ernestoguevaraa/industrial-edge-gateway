@@ -17,10 +17,12 @@
 #include <memory>
 #include <set>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -675,6 +677,326 @@ TEST_F(SqliteMessageStoreTest, ReopenWithRejectNewKeepsAnOversizedBacklog)
         std::make_unique<SqliteMessageStore>(options(1, 1'000, OverflowPolicy::RejectNew));
     EXPECT_EQ(store->size(), 3U);
     EXPECT_EQ(store->enqueue("t", "x", at_ms(9)).status, EnqueueStatus::RejectedFull);
+}
+
+// ---- Batch enqueue -------------------------------------------------------------------------
+
+static_assert(std::is_abstract_v<IMessageStore>);
+static_assert(std::has_virtual_destructor_v<IMessageStore>);
+static_assert(std::is_base_of_v<IMessageStore, SqliteMessageStore>);
+
+// Messages with topic "t", the given payloads and created_at = 1000 ms + index. The views refer
+// to `payloads`, which must outlive the result.
+std::vector<NewMessage> batch_of(const std::vector<std::string>& payloads)
+{
+    std::vector<NewMessage> batch;
+    batch.reserve(payloads.size());
+    for (std::size_t i = 0; i < payloads.size(); ++i) {
+        batch.push_back(NewMessage{.topic = "t",
+                                   .payload = payloads[i],
+                                   .created_at = at_ms(1000 + static_cast<std::int64_t>(i))});
+    }
+    return batch;
+}
+
+// A batch and the same messages enqueued one by one: same results, content and counters.
+struct BatchScenario
+{
+    const char* name;
+    std::size_t max_messages;
+    std::uint64_t max_bytes;
+    OverflowPolicy overflow;
+    std::vector<std::string> prefill;
+    std::vector<std::string> batch;
+};
+
+BatchScenario make_scenario(const char* name, std::size_t max_messages, std::uint64_t max_bytes,
+                            OverflowPolicy overflow, std::vector<std::string> prefill,
+                            std::vector<std::string> batch)
+{
+    return BatchScenario{.name = name,
+                         .max_messages = max_messages,
+                         .max_bytes = max_bytes,
+                         .overflow = overflow,
+                         .prefill = std::move(prefill),
+                         .batch = std::move(batch)};
+}
+
+::testing::AssertionResult same_outcome(const BatchScenario& scenario,
+                                        const std::filesystem::path& directory)
+{
+    const auto open_store = [&](const char* file) {
+        auto store = std::make_unique<SqliteMessageStore>(
+            MessageStoreOptions{.path = directory / file,
+                                .max_messages = scenario.max_messages,
+                                .max_bytes = scenario.max_bytes,
+                                .overflow = scenario.overflow,
+                                .sync = SyncMode::Normal});
+        for (const auto& payload : scenario.prefill) {
+            store->enqueue("t", payload, at_ms(1));
+        }
+        return store;
+    };
+    const auto sequential = open_store("sequential.db");
+    const auto batched = open_store("batched.db");
+
+    const auto messages = batch_of(scenario.batch);
+    std::vector<EnqueueResult> expected;
+    expected.reserve(messages.size());
+    for (const auto& message : messages) {
+        expected.push_back(sequential->enqueue(message.topic, message.payload, message.created_at));
+    }
+    const auto actual = batched->enqueue_batch(messages);
+
+    if (actual != expected) {
+        return ::testing::AssertionFailure() << "per-message results differ";
+    }
+    if (batched->peek(100) != sequential->peek(100)) {
+        return ::testing::AssertionFailure() << "stored messages differ";
+    }
+    if (batched->stats() != sequential->stats()) {
+        return ::testing::AssertionFailure() << "stats differ";
+    }
+    return ::testing::AssertionSuccess();
+}
+
+TEST_F(SqliteMessageStoreTest, EnqueueBatchAppendsInFifoOrderBetweenSingleEnqueues)
+{
+    const auto store = open();
+    const auto before = store->enqueue("plant/a", "before", at_ms(1));
+    const std::vector<NewMessage> batch{
+        {.topic = "plant/b", .payload = "1", .created_at = at_ms(10)},
+        {.topic = "plant/c", .payload = "2", .created_at = at_ms(5)}, // timestamps are metadata
+        {.topic = "plant/d", .payload = "", .created_at = at_ms(20)}};
+    const auto results = store->enqueue_batch(batch);
+    const auto after = store->enqueue("plant/e", "after", at_ms(30));
+
+    ASSERT_EQ(results.size(), 3U);
+    EXPECT_TRUE(std::ranges::all_of(results, [](const EnqueueResult& result) {
+        return result.status == EnqueueStatus::Stored && result.evicted == 0;
+    }));
+    const std::vector<MessageId> ids{before.id, results[0].id, results[1].id, results[2].id,
+                                     after.id};
+    // Strictly increasing: FIFO order and no id used twice.
+    EXPECT_EQ(std::ranges::adjacent_find(ids, std::greater_equal<>{}), ids.end());
+
+    const auto messages = store->peek(10);
+    EXPECT_EQ(ids_of(messages), ids);
+    EXPECT_EQ(payloads_of(messages), (std::vector<std::string>{"before", "1", "2", "", "after"}));
+    EXPECT_EQ(messages[2], (StoredMessage{.id = results[1].id,
+                                          .topic = "plant/c",
+                                          .payload = "2",
+                                          .created_at = at_ms(5),
+                                          .attempts = 0}));
+    const auto stats = store->stats();
+    EXPECT_EQ(stats.messages, 5U);
+    EXPECT_EQ(stats.enqueued, 5U);
+    EXPECT_EQ(stats.bytes, 7U * 5U + 6U + 1U + 1U + 0U + 5U);
+}
+
+TEST_F(SqliteMessageStoreTest, EmptyBatchChangesNothing)
+{
+    const auto store = open();
+    store->enqueue("t", "a", at_ms(1));
+    const auto before = store->stats();
+    EXPECT_TRUE(store->enqueue_batch({}).empty());
+    EXPECT_EQ(store->stats(), before);
+}
+
+TEST_F(SqliteMessageStoreTest, BatchHasTheSameOutcomeAsTheSameSingleEnqueues)
+{
+    const std::vector<BatchScenario> scenarios{
+        make_scenario("message limit, drop oldest", 3, 1000, OverflowPolicy::DropOldest, {"a", "b"},
+                      {"c", "d", "e"}),
+        make_scenario("batch larger than the message limit", 2, 1000, OverflowPolicy::DropOldest,
+                      {}, {"a", "b", "c", "d", "e"}),
+        make_scenario("byte limit, drop oldest", 100, 12, OverflowPolicy::DropOldest,
+                      {"aaa", "bbb"}, {"ccc", "ddddddd", "e"}),
+        make_scenario("too large in the middle", 100, 10, OverflowPolicy::DropOldest, {"x"},
+                      {"a", "0123456789", "b"}),
+        make_scenario("reject new, message limit", 3, 1000, OverflowPolicy::RejectNew, {"a", "b"},
+                      {"c", "d", "e"}),
+        make_scenario("reject new, byte limit, later smaller messages still fit", 100, 8,
+                      OverflowPolicy::RejectNew, {"aa"}, {"bbbbbbb", "cc", "d", "e"}),
+        make_scenario("reject new, everything refused", 1, 1000, OverflowPolicy::RejectNew, {"a"},
+                      {"b", "c"})};
+    for (const auto& scenario : scenarios) {
+        SCOPED_TRACE(scenario.name);
+        std::filesystem::create_directories(directory() / "twins");
+        EXPECT_TRUE(same_outcome(scenario, directory() / "twins"));
+        std::filesystem::remove_all(directory() / "twins");
+    }
+}
+
+TEST_F(SqliteMessageStoreTest, BatchLargerThanTheMessageLimitKeepsItsNewestMessages)
+{
+    const auto store = std::make_unique<SqliteMessageStore>(options(2));
+    const std::vector<std::string> payloads{"a", "b", "c", "d"};
+    const auto results = store->enqueue_batch(batch_of(payloads));
+    ASSERT_EQ(results.size(), 4U);
+    EXPECT_EQ(results[1].status, EnqueueStatus::Stored);
+    EXPECT_EQ(results[2].status, EnqueueStatus::StoredEvictedOldest); // evicts "a" of this batch
+    EXPECT_EQ(results[3].evicted, 1U);
+    EXPECT_EQ(payloads_of(store->peek(10)), (std::vector<std::string>{"c", "d"}));
+    EXPECT_EQ(store->stats().evicted, 2U);
+    EXPECT_EQ(store->stats().enqueued, 4U);
+}
+
+TEST_F(SqliteMessageStoreTest, InvalidTopicAnywhereInTheBatchThrowsBeforeWriting)
+{
+    const auto store = open();
+    const auto before = store->stats();
+    const std::vector<NewMessage> empty_topic{{.topic = "t", .payload = "a", .created_at = {}},
+                                              {.topic = "", .payload = "b", .created_at = {}}};
+    EXPECT_THROW(store->enqueue_batch(empty_topic), std::invalid_argument);
+    const std::string nul_topic = "a\0b"s;
+    const std::vector<NewMessage> with_nul{{.topic = "t", .payload = "a", .created_at = {}},
+                                           {.topic = nul_topic, .payload = "b", .created_at = {}}};
+    EXPECT_THROW(store->enqueue_batch(with_nul), std::invalid_argument);
+    EXPECT_TRUE(store->empty());
+    EXPECT_EQ(store->stats(), before);
+}
+
+TEST_F(SqliteMessageStoreTest, FailedWriteRollsBackTheWholeBatchAndItsEvictions)
+{
+    {
+        const auto store = std::make_unique<SqliteMessageStore>(options(3));
+        for (const char* payload : {"a", "b", "c"}) {
+            store->enqueue("t", payload, at_ms(1));
+        }
+    }
+    {
+        // An injected write failure for one topic (SQLITE_CONSTRAINT from a trigger).
+        RawDatabase db(path());
+        db.exec("CREATE TRIGGER fail_poison BEFORE INSERT ON pending_messages "
+                "WHEN NEW.topic = 'poison' BEGIN SELECT RAISE(ABORT, 'injected failure'); END");
+    }
+    const auto store = std::make_unique<SqliteMessageStore>(options(3));
+    const auto before = store->stats();
+    // "d" and "e" evict "a" and "b" before the failing insert.
+    const std::vector<NewMessage> batch{{.topic = "t", .payload = "d", .created_at = at_ms(2)},
+                                        {.topic = "t", .payload = "e", .created_at = at_ms(3)},
+                                        {.topic = "poison", .payload = "x", .created_at = at_ms(4)},
+                                        {.topic = "t", .payload = "f", .created_at = at_ms(5)}};
+    expect_store_error([&] { store->enqueue_batch(batch); }, StoreErrorKind::Internal);
+    EXPECT_EQ(payloads_of(store->peek(10)), (std::vector<std::string>{"a", "b", "c"}));
+    EXPECT_EQ(store->stats(), before);
+
+    // The store stays usable, and its counters still match the file.
+    const auto results = store->enqueue_batch(std::span{batch}.first(2));
+    EXPECT_EQ(results.size(), 2U);
+    EXPECT_EQ(payloads_of(store->peek(10)), (std::vector<std::string>{"c", "d", "e"}));
+    EXPECT_EQ(store->stats().evicted, 2U);
+    EXPECT_EQ(store->stats().messages, 3U);
+}
+
+TEST_F(SqliteMessageStoreTest, CommittedBatchSurvivesAProcessCrash)
+{
+    const std::vector<std::string> payloads{"0", "1", "2", "3", "4", "5", "6", "7", "8", "9"};
+    EXPECT_EXIT(
+        {
+            SqliteMessageStore crashing{options()};
+            crashing.enqueue_batch(batch_of(payloads));
+            std::_Exit(0);
+        },
+        ::testing::ExitedWithCode(0), "");
+    ASSERT_TRUE(std::filesystem::exists(path().string() + "-wal"));
+
+    const auto store = open();
+    EXPECT_EQ(payloads_of(store->peek(100)), payloads);
+    EXPECT_EQ(store->stats().bytes, 20U);
+}
+
+TEST_F(SqliteMessageStoreTest, IsUsableThroughTheInterface)
+{
+    const auto concrete = open();
+    IMessageStore& store = *concrete;
+    const auto first = store.enqueue("t", "a", at_ms(1));
+    const std::vector<std::string> payloads{"b", "c"};
+    store.enqueue_batch(batch_of(payloads));
+    EXPECT_EQ(store.size(), 3U);
+
+    const std::vector<MessageId> head{first.id};
+    EXPECT_EQ(store.record_attempt(head), 1U);
+    EXPECT_EQ(store.peek(1, 0).front().attempts, 1);
+    EXPECT_EQ(store.acknowledge(head), 1U);
+    EXPECT_EQ(payloads_of(store.peek(10)), payloads);
+    EXPECT_EQ(store.stats().acknowledged, 1U);
+}
+
+// ---- Quarantine ----------------------------------------------------------------------------
+
+std::chrono::system_clock::time_point quarantine_time()
+{
+    using namespace std::chrono;
+    return sys_days{year{2026} / 11 / 15} + 21h + 51min + 42s + 500ms;
+}
+
+// Enqueues `payloads`, then exits without closing the store, like a crash (run in a death test).
+[[noreturn]] void crash_after_enqueuing(const MessageStoreOptions& options,
+                                        const std::vector<std::string>& payloads)
+{
+    SqliteMessageStore crashing{options};
+    for (const auto& payload : payloads) {
+        crashing.enqueue("t", payload, at_ms(1));
+    }
+    std::_Exit(0);
+}
+
+std::string read_text(const std::filesystem::path& path)
+{
+    const std::ifstream file{path, std::ios::binary};
+    std::ostringstream content;
+    content << file.rdbuf();
+    return content.str();
+}
+
+TEST_F(SqliteMessageStoreTest, QuarantineMovesTheFileAndItsLogFilesAside)
+{
+    std::ofstream{path()} << "db";
+    std::ofstream{path().string() + "-wal"} << "wal";
+    std::ofstream{path().string() + "-journal"} << "journal";
+    const auto moved = quarantine_store_file(path(), quarantine_time());
+    EXPECT_EQ(moved, directory() / "store.db.quarantined-20261115T215142Z");
+    EXPECT_EQ(read_text(moved), "db");
+    EXPECT_EQ(read_text(moved.string() + "-wal"), "wal");
+    EXPECT_EQ(read_text(moved.string() + "-journal"), "journal");
+    for (const char* suffix : {"", "-wal", "-journal", "-shm"}) {
+        EXPECT_FALSE(std::filesystem::exists(path().string() + suffix)) << suffix;
+    }
+}
+
+TEST_F(SqliteMessageStoreTest, QuarantineNeverOverwritesAnEarlierQuarantine)
+{
+    std::ofstream{path()} << "first";
+    const auto first = quarantine_store_file(path(), quarantine_time());
+    std::ofstream{path()} << "second";
+    const auto second = quarantine_store_file(path(), quarantine_time());
+    EXPECT_EQ(second, directory() / "store.db.quarantined-20261115T215142Z-2");
+    EXPECT_EQ(read_text(first), "first");
+    EXPECT_EQ(read_text(second), "second");
+}
+
+TEST_F(SqliteMessageStoreTest, QuarantineOfAMissingFileThrows)
+{
+    EXPECT_THROW(static_cast<void>(quarantine_store_file(path(), quarantine_time())),
+                 std::filesystem::filesystem_error);
+}
+
+TEST_F(SqliteMessageStoreTest, QuarantinedStoreKeepsItsBacklogIncludingTheLog)
+{
+    // A crashed store leaves its committed messages in the write-ahead log.
+    EXPECT_EXIT(crash_after_enqueuing(options(), {"0", "1", "2", "3", "4"}),
+                ::testing::ExitedWithCode(0), "");
+    ASSERT_TRUE(std::filesystem::exists(path().string() + "-wal"));
+
+    const auto moved = quarantine_store_file(path(), std::chrono::system_clock::now());
+    auto moved_options = options();
+    moved_options.path = moved;
+    const SqliteMessageStore quarantined{moved_options};
+    EXPECT_EQ(payloads_of(quarantined.peek(10)),
+              (std::vector<std::string>{"0", "1", "2", "3", "4"}));
+    EXPECT_FALSE(std::filesystem::exists(path()));
 }
 
 // ---- Concurrency ---------------------------------------------------------------------------

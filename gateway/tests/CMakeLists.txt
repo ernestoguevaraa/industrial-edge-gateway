@@ -4,6 +4,7 @@ add_executable(
   gateway_tests
   config/config_loader_test.cpp
   config/modbus_config_test.cpp
+  config/persistence_config_test.cpp
   core/bounded_queue_test.cpp
   domain/data_quality_test.cpp
   domain/telemetry_json_test.cpp
@@ -32,6 +33,8 @@ add_executable(
   runtime/gateway_runtime_test.cpp
   runtime/multi_source_runtime_test.cpp
   runtime/opcua_source_runtime_test.cpp
+  runtime/persistence_factory_test.cpp
+  runtime/store_forward_runtime_test.cpp
   runtime/telemetry_mapping_test.cpp)
 # The adapter's private headers (gateway/src) are visible to its unit tests only.
 target_include_directories(gateway_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/gateway/src)
@@ -54,11 +57,13 @@ target_link_libraries(
           eclipse-paho-mqtt-c::paho-mqtt3a-static
           open62541
           SQLite::SQLite3
+          spdlog::spdlog
           GTest::gmock
           GTest::gtest_main)
 target_compile_definitions(
   gateway_tests PRIVATE IEG_EXAMPLE_CONFIG_PATH="${PROJECT_SOURCE_DIR}/configs/gateway.example.yaml"
-                        IEG_MIXED_EXAMPLE_CONFIG_PATH="${PROJECT_SOURCE_DIR}/configs/gateway.mixed.example.yaml")
+                        IEG_MIXED_EXAMPLE_CONFIG_PATH="${PROJECT_SOURCE_DIR}/configs/gateway.mixed.example.yaml"
+                        IEG_PERSISTENCE_EXAMPLE_CONFIG_PATH="${PROJECT_SOURCE_DIR}/configs/gateway.persistence.example.yaml")
 gateway_set_warnings(gateway_tests)
 
 gtest_discover_tests(gateway_tests)
