@@ -1,5 +1,6 @@
 // Multi-source configuration: optional OPC UA, Modbus TCP devices and points, cross-source rules.
 
+#include "config/config_test_support.hpp"
 #include "ieg/config/config_loader.hpp"
 
 #include <gmock/gmock.h>
@@ -124,17 +125,6 @@ std::string with_point(Point point)
 std::string with_device(Device device)
 {
     return modbus_only({std::move(device)});
-}
-
-std::vector<std::string> errors_for(const std::string& yaml)
-{
-    try {
-        (void)parse_config(yaml);
-    } catch (const ConfigError& error) {
-        return error.errors();
-    }
-    ADD_FAILURE() << "expected ConfigError for:\n" << yaml;
-    return {};
 }
 
 // Exactly one error, mentioning both the path and the problem.

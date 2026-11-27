@@ -1,5 +1,6 @@
 // Optional "persistence" section (store-and-forward, MVP 3): defaults, every key, validation.
 
+#include "config/config_test_support.hpp"
 #include "ieg/config/config_loader.hpp"
 #include "ieg/persistence/message_store.hpp"
 
@@ -49,17 +50,6 @@ std::string with_persistence(std::string_view body)
         start = end + 1;
     }
     return yaml;
-}
-
-std::vector<std::string> errors_for(const std::string& yaml)
-{
-    try {
-        (void)parse_config(yaml);
-    } catch (const ConfigError& error) {
-        return error.errors();
-    }
-    ADD_FAILURE() << "expected ConfigError for:\n" << yaml;
-    return {};
 }
 
 constexpr std::uint64_t kMiB = std::uint64_t{1024} * 1024;
