@@ -630,10 +630,22 @@ docker compose -f compose.persistence.yaml down            # keeps the backlog v
 docker compose -f compose.persistence.yaml down -v         # also deletes the backlog
 ```
 
-It uses the same host ports as the other demos; run one at a time. Unlike `compose.yaml` and
-`compose.mvp2.yaml`, this demo has no Compose smoke test in CI; the same behavior is covered by
-the end-to-end tests of the gateway executable (`gateway_integration_tests`,
-`GatewayEndToEnd.StoreAndForward*` and `GatewayEndToEnd.StoredBacklog*`).
+It uses the same host ports as the other demos; run one at a time. Its smoke test runs in CI
+(`compose-demo-mvp3` job) and on its own Compose project, random ports and volume, so it does
+not disturb a running demo:
+
+```bash
+scripts/compose-mvp3-smoke-test.sh
+IEG_SMOKE_ARTIFACTS=/tmp/mvp3-smoke scripts/compose-mvp3-smoke-test.sh   # keep store snapshots
+```
+
+It stops Mosquitto, snapshots the stopped gateway's store (31 messages after about 6 s), recreates
+the gateway with the broker still down and checks that the backlog is unchanged and growing,
+restores Mosquitto, and checks that every stored message is published with the identical topic
+and payload, in store-id order and before any newer telemetry (duplicates are reported, not
+failed), that the store is empty afterwards and that it reopens cleanly. The end-to-end tests of
+the gateway executable (`GatewayEndToEnd.StoreAndForward*`, `GatewayEndToEnd.StoredBacklog*`)
+cover the same outside Docker.
 
 ### 18.3 Failure test — MQTT broker outage with persistence
 

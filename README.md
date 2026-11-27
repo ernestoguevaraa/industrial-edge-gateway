@@ -221,6 +221,9 @@ GitHub Actions builds with GCC and Clang (Debug and Release, warnings as errors)
 - the MVP 2 mixed Compose smoke test (`scripts/compose-mvp2-smoke-test.sh`): OPC UA and Modbus
   topics, protocols, values and types, a Modbus-only restart without OPC UA interruption, a
   Mosquitto restart and a clean SIGTERM shutdown;
+- the MVP 3 store-and-forward Compose smoke test (`scripts/compose-mvp3-smoke-test.sh`): a
+  broker outage stored in the SQLite volume, a gateway recreation during the outage, and a
+  replay of every stored message with identical topic and payload, in FIFO order;
 - the Modbus simulator's own tests;
 - clang-tidy, clang-format and the simulator's own tests.
 

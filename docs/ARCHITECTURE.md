@@ -578,6 +578,12 @@ Modbus values, scales and JSON types (`"source_timestamp": null`), that restarti
 Modbus simulator does not interrupt OPC UA publishing, recovery of both protocols after a
 Mosquitto restart, and a clean SIGTERM shutdown.
 
+The MVP 3 smoke test (`scripts/compose-mvp3-smoke-test.sh`) runs `compose.persistence.yaml`. It
+reads the SQLite store directly, only while the gateway is stopped (the store holds an exclusive
+lock), and compares those snapshots with what a subscriber receives: the backlog survives a
+gateway recreation during a broker outage, every stored message is published byte-identical, in
+store-id order and before newer telemetry, and the store is empty and reopens cleanly afterwards.
+
 ## 7. Security
 
 MVP 1 uses local anonymous OPC UA (security mode None) and unauthenticated MQTT for development
