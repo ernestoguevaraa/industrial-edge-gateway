@@ -101,6 +101,15 @@ target_include_directories(gateway PRIVATE include)
 target_link_libraries(gateway PRIVATE gateway_config gateway_runtime spdlog::spdlog)
 gateway_set_warnings(gateway)
 
+if(GATEWAY_BUILD_BENCHMARKS)
+  # Uses the real SQLite store and MQTT publisher; Paho and SQLite directly for its MQTT receiver
+  # and for inspecting closed store files.
+  add_executable(ieg-store-bench bench/store_bench.cpp)
+  target_link_libraries(ieg-store-bench PRIVATE gateway_persistence gateway_mqtt gateway_domain
+                                                SQLite::SQLite3 eclipse-paho-mqtt-c::paho-mqtt3a-static Threads::Threads)
+  gateway_set_warnings(ieg-store-bench)
+endif()
+
 if(GATEWAY_BUILD_TESTS)
   add_subdirectory(tests)
 endif()
