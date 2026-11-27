@@ -140,7 +140,16 @@ private:
     void enter_memory_only(std::string_view operation, std::string_view kind, int native_code,
                            std::string_view error);
 
+    // One attempt and what it means for the message.
+    struct Outcome
+    {
+        Attempt attempt;
+        Decision decision;
+    };
+
     // ---- Publishing ----
+    // attempt(), count() and decide(), in that order.
+    Outcome publish_once(std::string_view destination, std::string_view payload);
     Attempt attempt(std::string_view destination, std::string_view payload);
     void count(const Attempt& attempt);
     void count_drop(const Attempt& attempt);

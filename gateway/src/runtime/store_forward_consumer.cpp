@@ -154,9 +154,7 @@ void StoreForwardConsumer::memory_only_step(const ConsumerSignals& signals)
     }
     // One attempt per point, as without a store.
     const auto& head = pending_.front();
-    const Attempt result = attempt(head.message.destination, head.message.payload);
-    count(result);
-    const Decision decision = decide(result);
+    const auto [result, decision] = publish_once(head.message.destination, head.message.payload);
     if (decision.verdict == Verdict::Stop) {
         return; // shutdown: finish() handles the point
     }
@@ -239,9 +237,7 @@ void StoreForwardConsumer::collect(std::chrono::milliseconds timeout)
 void StoreForwardConsumer::publish_live_head()
 {
     auto& head = pending_.front();
-    const Attempt result = attempt(head.message.destination, head.message.payload);
-    count(result);
-    const Decision decision = decide(result);
+    const auto [result, decision] = publish_once(head.message.destination, head.message.payload);
     switch (decision.verdict) {
     case Verdict::Delivered:
         note_delivered();
@@ -297,9 +293,8 @@ void StoreForwardConsumer::publish_remaining_live(bool memory_only)
             continue; // an unencodable point was dropped, or pending_ has the new one
         }
         auto& head = pending_.front();
-        const Attempt result = attempt(head.message.destination, head.message.payload);
-        count(result);
-        const Decision decision = decide(result);
+        const auto [result, decision] =
+            publish_once(head.message.destination, head.message.payload);
         if (decision.verdict == Verdict::Delivered) {
             note_delivered();
             pending_.pop_front();
@@ -427,9 +422,7 @@ void StoreForwardConsumer::replay()
         if (!signals.connected || signals.draining || spill_due(Clock::now())) {
             break;
         }
-        const Attempt result = attempt(message.topic, message.payload);
-        count(result);
-        const Decision decision = decide(result);
+        const auto [result, decision] = publish_once(message.topic, message.payload);
         if (decision.verdict == Verdict::Delivered) {
             done.push_back(message.id);
             bump(context_.counters.replayed);
@@ -548,11 +541,10 @@ bool StoreForwardConsumer::try_store_recovery()
     context_.log.info("event=store_recovered failed_operations={} backlog_messages={} probe={}",
                       failed_store_operations_, backlog_, wrote ? "write" : "read");
     failed_store_operations_ = 0;
+    mode_ = ConsumerMode::Direct; // leaves MemoryOnly, so enter_store_forward() logs a new episode
     if (backlog_ > 0) {
-        mode_ = ConsumerMode::Direct; // so that enter_store_forward() logs the new episode
         enter_store_forward("store_recovered", nullptr);
     } else {
-        mode_ = ConsumerMode::Direct;
         publish_mode();
     }
     return true;
@@ -619,6 +611,15 @@ StoreForwardConsumer::Attempt StoreForwardConsumer::attempt(std::string_view des
                                                    std::string{"publish threw: "} + error.what()),
                        .threw = true};
     }
+}
+
+StoreForwardConsumer::Outcome StoreForwardConsumer::publish_once(std::string_view destination,
+                                                                 std::string_view payload)
+{
+    Outcome outcome{.attempt = attempt(destination, payload), .decision = {}};
+    count(outcome.attempt);
+    outcome.decision = decide(outcome.attempt);
+    return outcome;
 }
 
 void StoreForwardConsumer::count(const Attempt& attempt)
