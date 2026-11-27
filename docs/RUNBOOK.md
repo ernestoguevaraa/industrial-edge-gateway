@@ -197,7 +197,8 @@ ctest --test-dir build --output-on-failure
 
 The integration tests run when `IEG_SIMULATOR_PYTHON` (a Python with
 `simulator/requirements.txt` installed) and `IEG_MOSQUITTO` (path to the `mosquitto` binary) are
-set; otherwise they are skipped.
+set; otherwise they are skipped (CTest lists them as `Skipped` and still succeeds). Set
+`IEG_REQUIRE_INTEGRATION=1`, as CI does, to make a missing dependency fail them instead.
 
 ## 9. Validate OPC UA Simulator
 

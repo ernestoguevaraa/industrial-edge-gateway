@@ -147,6 +147,9 @@ protected:
     {
         const auto python = SimulatorProcess::python_from_environment();
         if (!python) {
+            if (ieg::testing::integration_required()) {
+                FAIL() << "IEG_SIMULATOR_PYTHON is not set but IEG_REQUIRE_INTEGRATION=1";
+            }
             GTEST_SKIP() << "IEG_SIMULATOR_PYTHON is not set; skipping simulator integration";
         }
         simulator_ = std::make_unique<SimulatorProcess>(*python, SimulatorProcess::free_port());

@@ -101,18 +101,19 @@ git ls-files --eol | grep -v 'w/lf'                         # must print nothing
 CC=clang CXX=clang++ cmake -S . -B build-ai-tidy -G Ninja -DCMAKE_BUILD_TYPE=Debug \
   -DGATEWAY_ENABLE_CLANG_TIDY=ON -DCLANG_TIDY_EXE=$IEG_DEV/bin/clang-tidy-18 $IEG_CMAKE_ARGS
 nohup cmake --build build-ai-tidy --parallel > /tmp/tidy.log 2>&1 &
-grep 'warning:' /tmp/tidy.log | sort -u
+grep -E 'warning:|error:' /tmp/tidy.log | sort -u   # must print nothing
 ```
 
-Without `IEG_MOSQUITTO` and `IEG_SIMULATOR_PYTHON` the integration tests are skipped, not failed;
-`env.sh` sets both. `clang` finds GCC 13's libstdc++ by itself here; if it ever reports
+Without `IEG_MOSQUITTO` and `IEG_SIMULATOR_PYTHON` the integration tests are skipped, not failed,
+and CTest lists them as `Skipped` but still exits with success; `env.sh` sets both. With
+`IEG_REQUIRE_INTEGRATION=1` (set in CI, together with `scripts/ci/check-integration-prereqs.sh`)
+a missing dependency fails the integration tests instead. `clang` finds GCC 13's libstdc++ by itself here; if it ever reports
 `'chrono' file not found`, add `-DCMAKE_CXX_FLAGS=--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/13`.
 
-clang-tidy baseline (compare against it; CI does not fail on warnings, but no new ones may be
-added): after MVP 3 step 2, six warnings, all in `tests/persistence/sqlite_message_store_test.cpp`
-and older than MVP 3 step 2 — three `performance-inefficient-vector-operation` and three
-`readability-function-cognitive-complexity`. (At commit `926c515` there was also a
-`readability-redundant-member-init` in `message_store.hpp`, fixed in step 2.)
+clang-tidy baseline: zero. `.clang-tidy` sets `WarningsAsErrors: '*'`, so any diagnostic in project
+code fails the build (and the CI job); third-party code is not analysed (see the comment there).
+The six warnings of MVP 3 step 2 in `tests/persistence/sqlite_message_store_test.cpp` were fixed
+in `2e63db9`.
 
 ## 4. If a download fails
 

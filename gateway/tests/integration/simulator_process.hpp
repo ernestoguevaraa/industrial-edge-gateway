@@ -14,6 +14,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -22,6 +23,15 @@
 extern char** environ;
 
 namespace ieg::testing {
+
+// IEG_REQUIRE_INTEGRATION=1 (set by CI) turns a missing integration dependency
+// (IEG_SIMULATOR_PYTHON, IEG_MOSQUITTO) into a test failure instead of a skip, so a misconfigured
+// job cannot pass with its integration tests silently skipped. Local runs may leave it unset.
+inline bool integration_required()
+{
+    const char* value = std::getenv("IEG_REQUIRE_INTEGRATION"); // NOLINT(concurrency-mt-unsafe)
+    return value != nullptr && std::string_view{value} == "1";
+}
 
 // Runs `python -m plant_simulator` from the repository's simulator/ directory.
 // The interpreter comes from IEG_SIMULATOR_PYTHON and must have the simulator's

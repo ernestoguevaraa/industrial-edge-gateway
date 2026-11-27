@@ -513,6 +513,10 @@ protected:
         const auto python = SimulatorProcess::python_from_environment();
         const auto mosquitto = MosquittoProcess::binary_from_environment();
         if (!python || !mosquitto) {
+            if (ieg::testing::integration_required()) {
+                FAIL() << "IEG_SIMULATOR_PYTHON or IEG_MOSQUITTO is not set but "
+                          "IEG_REQUIRE_INTEGRATION=1";
+            }
             GTEST_SKIP() << "IEG_SIMULATOR_PYTHON and IEG_MOSQUITTO are required";
         }
         simulator_ = std::make_unique<SimulatorProcess>(*python, SimulatorProcess::free_port());

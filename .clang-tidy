@@ -23,7 +23,10 @@ Checks: >
   readability-*,
   -readability-identifier-length,
   -readability-magic-numbers
-WarningsAsErrors: ''
+# Every enabled check is an error, so a project warning fails the clang-tidy build (CI). Only
+# project code is analysed: CMAKE_CXX_CLANG_TIDY is set after the third-party targets are
+# declared, and HeaderFilterRegex limits header diagnostics to gateway/ sources.
+WarningsAsErrors: '*'
 HeaderFilterRegex: '.*/gateway/(src|include|tests)/.*'
 FormatStyle: file
 CheckOptions:

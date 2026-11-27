@@ -126,6 +126,9 @@ protected:
     {
         const auto binary = MosquittoProcess::binary_from_environment();
         if (!binary) {
+            if (ieg::testing::integration_required()) {
+                FAIL() << "IEG_MOSQUITTO is not set but IEG_REQUIRE_INTEGRATION=1";
+            }
             GTEST_SKIP() << "IEG_MOSQUITTO is not set; skipping Mosquitto integration";
         }
         broker_ = std::make_unique<MosquittoProcess>(*binary, SimulatorProcess::free_port(),

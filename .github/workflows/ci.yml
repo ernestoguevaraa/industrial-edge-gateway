@@ -25,6 +25,8 @@ jobs:
     env:
       CC: ${{ matrix.compiler.cc }}
       CXX: ${{ matrix.compiler.cxx }}
+      # A missing integration dependency fails the integration tests instead of skipping them.
+      IEG_REQUIRE_INTEGRATION: "1"
     steps:
       - uses: actions/checkout@v5
 
@@ -46,6 +48,11 @@ jobs:
           python -m venv "$RUNNER_TEMP/simvenv"
           "$RUNNER_TEMP/simvenv/bin/pip" install -r simulator/requirements.txt
           echo "IEG_SIMULATOR_PYTHON=$RUNNER_TEMP/simvenv/bin/python" >> "$GITHUB_ENV"
+
+      - name: Check integration test prerequisites
+        # Fails fast if Mosquitto or the simulator interpreter is unusable, or if
+        # IEG_REQUIRE_INTEGRATION is not 1 (scripts/ci/check-integration-prereqs.sh).
+        run: scripts/ci/check-integration-prereqs.sh
 
       - name: Configure
         run: >
