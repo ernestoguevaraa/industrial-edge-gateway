@@ -95,6 +95,7 @@ public:
         std::vector<std::vector<std::string>> result;
         while (sqlite3_step(statement.get()) == SQLITE_ROW) {
             std::vector<std::string> row;
+            row.reserve(static_cast<std::size_t>(sqlite3_column_count(statement.get())));
             for (int column = 0; column < sqlite3_column_count(statement.get()); ++column) {
                 row.push_back(column_text(statement.get(), column));
             }
@@ -356,6 +357,7 @@ TEST_F(SqliteMessageStoreTest, PeekHonoursLimitAndAfter)
 {
     const auto store = open();
     std::vector<MessageId> ids;
+    ids.reserve(5);
     for (int i = 0; i < 5; ++i) {
         ids.push_back(store->enqueue("t", std::to_string(i), at_ms(i)).id);
     }
@@ -428,6 +430,7 @@ TEST_F(SqliteMessageStoreTest, AcknowledgeDeletesOnlyTheConfirmedMessages)
 {
     const auto store = open();
     std::vector<MessageId> ids;
+    ids.reserve(4);
     for (int i = 0; i < 4; ++i) {
         ids.push_back(store->enqueue("t", std::to_string(i), at_ms(i)).id);
     }
@@ -472,6 +475,8 @@ TEST_F(SqliteMessageStoreTest, RecordAttemptIncrementsAttempts)
 
 // ---- Limits --------------------------------------------------------------------------------
 
+// GoogleTest assertion macros inflate the cognitive complexity of this test body.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEST_F(SqliteMessageStoreTest, MessageLimitDropsTheOldest)
 {
     const auto store = std::make_unique<SqliteMessageStore>(options(3));
@@ -620,6 +625,8 @@ TEST_F(SqliteMessageStoreTest, IdsAreNeverReusedAfterTheStoreWasEmptied)
     EXPECT_GT(next.id, last);
 }
 
+// GoogleTest assertion macros inflate the cognitive complexity of this test body.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEST_F(SqliteMessageStoreTest, CommittedMessagesSurviveAProcessCrash)
 {
     // The child process enqueues, then exits without destructors or sqlite3_close: the store's
@@ -1001,6 +1008,8 @@ TEST_F(SqliteMessageStoreTest, QuarantinedStoreKeepsItsBacklogIncludingTheLog)
 
 // ---- Concurrency ---------------------------------------------------------------------------
 
+// GoogleTest assertion macros inflate the cognitive complexity of this test body.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEST_F(SqliteMessageStoreTest, ConcurrentProducersAndConsumerKeepConsistentTotals)
 {
     auto store_options = options(100'000);
