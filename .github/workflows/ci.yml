@@ -183,6 +183,32 @@ jobs:
         # shutdown (scripts/compose-mvp2-smoke-test.sh).
         run: scripts/compose-mvp2-smoke-test.sh
 
+  compose-demo-mvp3:
+    name: Compose MVP 3 store-and-forward smoke test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Run MVP 3 Compose smoke test
+        # Plant simulator + gateway with its SQLite store in a named volume + Mosquitto
+        # (compose.persistence.yaml): normal publishing; Mosquitto stopped while telemetry is
+        # stored; gateway recreated (same volume) with the broker still down, backlog preserved;
+        # Mosquitto back: every stored message published with identical topic and payload, in
+        # FIFO order, before newer data; empty store afterwards; clean SIGTERM stops and an
+        # integrity-checked reopen (scripts/compose-mvp3-smoke-test.sh).
+        env:
+          IEG_SMOKE_ARTIFACTS: ${{ runner.temp }}/mvp3-smoke
+        run: scripts/compose-mvp3-smoke-test.sh
+
+      - name: Upload store snapshots and captures
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mvp3-smoke-artifacts
+          path: ${{ runner.temp }}/mvp3-smoke
+          if-no-files-found: ignore
+
   format:
     name: clang-format
     runs-on: ubuntu-24.04
