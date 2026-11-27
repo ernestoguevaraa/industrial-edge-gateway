@@ -647,6 +647,23 @@ failed), that the store is empty afterwards and that it reopens cleanly. The end
 the gateway executable (`GatewayEndToEnd.StoreAndForward*`, `GatewayEndToEnd.StoredBacklog*`)
 cover the same outside Docker.
 
+### 18.2a Sizing and limits
+
+Measured in `docs/MVP3_PERFORMANCE.md` (laptop, virtual disk; repeat its benchmarks on the target
+hardware):
+
+- Disk for the store: about 1.4 × `max_bytes` + 8 MiB, or about 300 bytes × `max_messages` +
+  8 MiB for messages like the demo's (246 bytes of topic + payload). The file never shrinks; free
+  pages are reused. The write-ahead log stays at about 4 MiB while the gateway runs and is
+  removed on a clean stop.
+- Keep free space on the store's filesystem: on a full disk the backlog is kept but cannot be
+  replayed (deleting also needs space) until space is freed (`event=store_error`, MemoryOnly).
+- Storing costs little (1 000 messages/s: about 2 commits/s, under 4 % of one core with
+  `sync: full`). The replay drains about 3 000-6 000 messages/s (one QoS 1 PUBACK at a time):
+  a full default backlog of 100 000 messages takes 20-35 s, and live data waits behind it.
+- `sync: normal` made short replays about 40 % faster on this slow-fsync disk (no difference in
+  long, CPU-bound replays), at the cost of the most recent transactions on a power loss (§18.1).
+
 ### 18.3 Failure test — MQTT broker outage with persistence
 
 ```bash
