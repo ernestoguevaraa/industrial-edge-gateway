@@ -1,8 +1,9 @@
 #pragma once
 
+#include "integration/child_process.hpp"
+
 #include <netinet/in.h>
 #include <signal.h>
-#include <spawn.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -18,7 +19,7 @@
 #include <thread>
 #include <vector>
 
-// POSIX process environment for posix_spawnp.
+// POSIX process environment, passed to the spawned helper process.
 // NOLINTNEXTLINE(readability-redundant-declaration,cppcoreguidelines-avoid-non-const-global-variables)
 extern char** environ;
 
@@ -104,11 +105,7 @@ public:
         }
         envp.push_back(nullptr);
 
-        if (::posix_spawnp(&pid_, python_.c_str(), nullptr, nullptr, argv.data(), envp.data()) !=
-            0) {
-            pid_ = -1;
-            throw std::runtime_error("could not spawn simulator with " + python_);
-        }
+        pid_ = spawn_child(argv.data(), envp.data());
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{20};
         while (!accepts_connections()) {
             if (std::chrono::steady_clock::now() > deadline || !running()) {

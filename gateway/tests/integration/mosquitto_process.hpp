@@ -1,9 +1,9 @@
 #pragma once
 
-#include <fcntl.h>
+#include "integration/child_process.hpp"
+
 #include <netinet/in.h>
 #include <signal.h>
-#include <spawn.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -22,7 +22,7 @@
 #include <utility>
 #include <vector>
 
-// POSIX process environment for posix_spawn.
+// POSIX process environment, passed to the spawned helper process.
 // NOLINTNEXTLINE(readability-redundant-declaration,cppcoreguidelines-avoid-non-const-global-variables)
 extern char** environ;
 
@@ -78,17 +78,7 @@ public:
         std::string config = (directory_ / "mosquitto.conf").string();
         std::string flag = "-c";
         std::vector<char*> argv{binary_.data(), flag.data(), config.data(), nullptr};
-        posix_spawn_file_actions_t actions{};
-        ::posix_spawn_file_actions_init(&actions);
-        ::posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
-        ::posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
-        const int rc =
-            ::posix_spawn(&pid_, binary_.c_str(), &actions, nullptr, argv.data(), environ);
-        ::posix_spawn_file_actions_destroy(&actions);
-        if (rc != 0) {
-            pid_ = -1;
-            throw std::runtime_error("could not spawn " + binary_);
-        }
+        pid_ = spawn_child(argv.data(), environ, "/dev/null");
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
         while (!accepts_connections()) {
             if (std::chrono::steady_clock::now() > deadline) {

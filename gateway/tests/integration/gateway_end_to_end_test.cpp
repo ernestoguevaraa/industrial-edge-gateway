@@ -2,16 +2,15 @@
 // deterministic in-process Modbus TCP server and a real Mosquitto broker. Skipped unless both
 // IEG_SIMULATOR_PYTHON and IEG_MOSQUITTO are set.
 
+#include "integration/child_process.hpp"
 #include "integration/mosquitto_process.hpp"
 #include "integration/mqtt_test_subscriber.hpp"
 #include "integration/simulator_process.hpp"
 #include "integration/tcp_proxy.hpp"
 #include "modbus/modbus_test_server.hpp"
 
-#include <fcntl.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
-#include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -34,7 +33,7 @@
 #include <thread>
 #include <vector>
 
-// POSIX process environment for posix_spawn.
+// POSIX process environment, passed to the spawned gateway.
 // NOLINTNEXTLINE(readability-redundant-declaration,cppcoreguidelines-avoid-non-const-global-variables)
 extern char** environ;
 
@@ -255,18 +254,7 @@ public:
         std::string binary = IEG_GATEWAY_BINARY;
         std::string config_arg = config.string();
         std::vector<char*> argv{binary.data(), config_arg.data(), nullptr};
-        posix_spawn_file_actions_t actions{};
-        ::posix_spawn_file_actions_init(&actions);
-        ::posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, log.c_str(),
-                                           O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        ::posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO);
-        const int rc =
-            ::posix_spawn(&pid_, binary.c_str(), &actions, nullptr, argv.data(), environ);
-        ::posix_spawn_file_actions_destroy(&actions);
-        if (rc != 0) {
-            pid_ = -1;
-            throw std::runtime_error("could not spawn " + binary);
-        }
+        pid_ = spawn_child(argv.data(), environ, log.string());
     }
     ~GatewayProcess()
     {
