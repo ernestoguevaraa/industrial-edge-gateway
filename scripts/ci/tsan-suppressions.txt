@@ -1,0 +1,32 @@
+# ThreadSanitizer suppressions for third-party code only (scripts/ci/sanitizer-tests.sh tsan).
+#
+# Rules for this file:
+# - Only reports whose racing access or lock edge is inside a dependency, reproduced and analysed
+#   (audit 3.3). Never a pattern that can match gateway code (ieg::...).
+# - race_top: matches only the TOP frame of an access, so a race in a gateway callback that runs
+#   on a library thread (its top frame is the gateway function) is still reported. Plain race:
+#   would match any frame of either stack (e.g. MQTTAsync_receiveThread) and hide those.
+# - Remove an entry when the dependency is upgraded and the report is gone.
+
+# ---- Eclipse Paho MQTT C 1.3.16 (cmake/Dependencies.cmake) --------------------------------------
+# MQTTAsync_connect() writes client fields (keepAliveInterval, cleansession, maxInflightMessages,
+# MQTTAsync.c:700-708) after releasing mqttasync_mutex; Paho's send thread reads them under that
+# mutex in MQTTAsync_checkTimeouts(). Both accesses are inside Paho (40 reports).
+race_top:MQTTAsync_connect
+# setRetryLoopInterval(), called by MQTTAsync_connect(), writes the global retryLoopIntervalms
+# without a lock; MQTTAsync_retry() reads it on Paho's threads (2 reports).
+race_top:setRetryLoopInterval
+# MQTTAsync_sendThread() writes the global sendThread_state without a lock while
+# MQTTAsync_receiveThread() reads it at thread exit (MQTTAsyncUtils.c:1865 / 2392) (2 reports).
+race_top:MQTTAsync_sendThread
+
+# ---- open62541 1.4.21 amalgamation (cmake/Dependencies.cmake) ------------------------------------
+# Lock-order inversion between open62541's client lock and its event-loop timer lock, both taken
+# by the one OPC UA client thread: UA_Client_connect() holds the client lock and registers its
+# housekeeping timer (UA_Timer_addRepeatedCallback takes the timer lock); the timer later runs
+# clientHouseKeeping(), which takes the client lock under the timer lock (6 reports). A single
+# thread cannot deadlock with itself here, and the gateway never calls open62541 while holding a
+# mutex of its own (Open62541Client: lifecycle_mutex_ only guards start/stop, wait_mutex_ only the
+# backoff wait), so no cycle can involve a gateway mutex. UA_Timer_addRepeatedCallback is never on
+# the stack of a gateway callback.
+deadlock:UA_Timer_addRepeatedCallback

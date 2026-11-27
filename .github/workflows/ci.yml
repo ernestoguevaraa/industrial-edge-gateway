@@ -15,6 +15,8 @@ jobs:
   build-test:
     name: ${{ matrix.compiler.name }} / ${{ matrix.build_type }}
     runs-on: ubuntu-24.04
+    # Bounds a hung build or test run (a full run takes well under 20 minutes).
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -64,7 +66,47 @@ jobs:
         run: cmake --build build --parallel
 
       - name: Test
-        run: ctest --test-dir build --output-on-failure
+        # 120 s per test: about six times the slowest test (18.6 s). CTest kills the process tree
+        # of a test that times out; the helper processes of the integration tests also die with
+        # their test process (gateway/tests/integration/child_process.hpp).
+        run: ctest --test-dir build --output-on-failure --timeout 120
+
+  sanitizers:
+    name: sanitizer / ${{ matrix.sanitizer }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # asan: AddressSanitizer + UndefinedBehaviorSanitizer + LeakSanitizer.
+        # tsan: ThreadSanitizer with third-party-only suppressions (scripts/ci/tsan-suppressions.txt).
+        sanitizer: [asan, tsan]
+    env:
+      CC: gcc
+      CXX: g++
+      IEG_REQUIRE_INTEGRATION: "1"
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y ninja-build libmbedtls-dev libmodbus-dev libsqlite3-dev mosquitto
+          echo "IEG_MOSQUITTO=/usr/sbin/mosquitto" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install simulator for integration tests
+        run: |
+          python -m venv "$RUNNER_TEMP/simvenv"
+          "$RUNNER_TEMP/simvenv/bin/pip" install -r simulator/requirements.txt
+          echo "IEG_SIMULATOR_PYTHON=$RUNNER_TEMP/simvenv/bin/python" >> "$GITHUB_ENV"
+
+      - name: Build and test with ${{ matrix.sanitizer }}
+        # Same command as for local reproduction; fails on any sanitizer report, skipped
+        # integration test (prerequisites are checked first) or test over 120 s.
+        run: scripts/ci/sanitizer-tests.sh ${{ matrix.sanitizer }} build
 
   simulator:
     name: simulator (Python 3.12)

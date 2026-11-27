@@ -102,7 +102,17 @@ CC=clang CXX=clang++ cmake -S . -B build-ai-tidy -G Ninja -DCMAKE_BUILD_TYPE=Deb
   -DGATEWAY_ENABLE_CLANG_TIDY=ON -DCLANG_TIDY_EXE=$IEG_DEV/bin/clang-tidy-18 $IEG_CMAKE_ARGS
 nohup cmake --build build-ai-tidy --parallel > /tmp/tidy.log 2>&1 &
 grep -E 'warning:|error:' /tmp/tidy.log | sort -u   # must print nothing
+
+# Sanitizers: the same script as the CI job "sanitizer" (GCC, Debug, full CTest with the real
+# integration dependencies; IEG_REQUIRE_INTEGRATION=1 is required). Each takes 15-30 minutes.
+CC=gcc CXX=g++ IEG_REQUIRE_INTEGRATION=1 scripts/ci/sanitizer-tests.sh asan build-ai-asan
+CC=gcc CXX=g++ IEG_REQUIRE_INTEGRATION=1 scripts/ci/sanitizer-tests.sh tsan build-ai-tsan
 ```
+
+`sanitizer-tests.sh tsan` runs the build and CTest under `setarch -R` (no address randomization):
+GCC 13's ThreadSanitizer otherwise aborts with `FATAL: ThreadSanitizer: unexpected memory mapping`
+on kernels with 32 bits of mmap randomization, including WSL 2. Its suppressions
+(`scripts/ci/tsan-suppressions.txt`) cover third-party reports only; see the comments there.
 
 Without `IEG_MOSQUITTO` and `IEG_SIMULATOR_PYTHON` the integration tests are skipped, not failed,
 and CTest lists them as `Skipped` but still exits with success; `env.sh` sets both. With
