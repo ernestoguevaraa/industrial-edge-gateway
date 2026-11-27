@@ -677,6 +677,21 @@ Duplicates (never a loss): a retry after `Timeout` (outcome unknown); a crash, o
 MemoryOnly, where live points may overtake the stored backlog (D11); evictions leave gaps but
 never reorder.
 
+### 7.5 Residual risks (audits 3.2 and 3.3)
+
+Known consequences of the current policies, documented rather than changed; none is a defect of
+the implementation. Changing any of them is a policy decision for a later increment.
+
+| Risk | Behaviour and bound | Operator signal |
+|---|---|---|
+| Long pause after permanent rejections (D19) | A head message the broker keeps rejecting permanently (e.g. an ACL that denies its topic) pauses the replay indefinitely; it is probed every `retry_max_delay` (30 s). Everything behind it, live data included, waits in the store. | `event=replay_paused` (error) at every probe, `mode=paused` |
+| Saturation with `reject_new` | While the replay cannot drain (outage, pause), the store fills and every new message is refused: the newest data is lost, the oldest kept. With `drop_oldest` the oldest are evicted instead. | `store_rejected`, `event=store_rejected` (warn, first per episode) |
+| Duplicates after `Timeout` | The outcome of a `Timeout` is unknown, so the retry may publish the message a second time (up to `max_attempts` times). Consumers must tolerate duplicates (at-least-once). | `timeout` |
+| Limits of the loss counters | `permanent_dropped` also counts a message dropped at `max_attempts` after `Timeout`s, which the broker may in fact have received; points lost in memory on a crash, and committed transactions lost on a power loss with `sync: normal`, are not counted anywhere (the process is gone). | — |
+| MemoryOnly (D11) | While the store fails: MVP 2 semantics (one attempt per live point, `memory_only_dropped` for retryable failures), no FIFO with respect to the stored backlog, and the pause of D19 does not apply: permanent rejections are dropped (`permanent_dropped`), however many. | `event=store_error`, `mode=memory_only`, `store_errors` |
+| Consecutive rejections across MemoryOnly | D19 counts consecutive permanent rejections "in any mode", so the count is neither reset on entering nor on leaving MemoryOnly: if the store recovers after `permanent_pause_threshold` or more consecutive rejections, the first permanent rejection afterwards pauses at once. Deliberate (the rejections really are consecutive), not a defect; nothing is lost by it. Proposal for review: keep it; the alternative of resetting the count on recovery would let up to `permanent_pause_threshold - 1` more messages be dropped before the pause. | `event=replay_paused count=N` with N above the threshold |
+| Third-party data races under TSan | Paho MQTT C 1.3.16 writes client fields and two globals without its lock (`MQTTAsync_connect`, `setRetryLoopInterval`, `MQTTAsync_sendThread`); open62541 1.4.21 reports a lock-order inversion inside one thread. Reproduced and suppressed narrowly in `scripts/ci/tsan-suppressions.txt` (each entry justified); no report involves gateway code. The Paho races are on configuration values written once per connect and are not known to cause misbehaviour, but they are undefined behaviour in the dependency. | the TSan CI job |
+
 ## 8. Configuration schema
 
 ```yaml
