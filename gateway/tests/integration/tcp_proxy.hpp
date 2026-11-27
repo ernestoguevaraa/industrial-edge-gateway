@@ -84,12 +84,14 @@ private:
             if (::poll(fds.data(), fds.size(), 20) <= 0) {
                 continue;
             }
+            // Only the pairs that were polled: accept_one() may append one that has no pollfd
+            // entry yet (it is polled in the next round).
+            const std::size_t polled = pairs_.size();
             if ((fds[0].revents & POLLIN) != 0) {
                 accept_one();
             }
             std::vector<std::size_t> closed;
-            // NOLINTNEXTLINE(modernize-loop-convert): the index also selects the pollfd entries.
-            for (std::size_t i = 0; i < pairs_.size(); ++i) {
+            for (std::size_t i = 0; i < polled; ++i) {
                 const auto& [client, server] = pairs_[i];
                 const bool client_ok = forward(fds[1 + 2 * i], client, server, buffer);
                 const bool server_ok = forward(fds[2 + 2 * i], server, client, buffer);

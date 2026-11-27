@@ -19,6 +19,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <exception>
 #include <filesystem>
@@ -200,6 +201,13 @@ public:
         gate_open_ = false;
     }
 
+    // Lets the first `attempts` attempts pass, then closes the gate for the next one.
+    void close_gate_after(std::size_t attempts)
+    {
+        const std::lock_guard lock(mutex_);
+        close_gate_after_ = attempts;
+    }
+
     void open_gate()
     {
         {
@@ -241,7 +249,9 @@ private:
     PublishResult send(std::string_view destination, std::string_view payload)
     {
         std::unique_lock lock(mutex_);
-        ++started_;
+        if (++started_ > close_gate_after_) {
+            gate_open_ = false;
+        }
         changed_.wait(lock, [this] { return gate_open_ || stopped_; });
         PublishResult result = default_;
         if (stopped_) {
@@ -266,6 +276,7 @@ private:
     std::vector<Attempt> attempts_;
     std::size_t started_{0};
     bool gate_open_{true};
+    std::size_t close_gate_after_{std::numeric_limits<std::size_t>::max()};
     bool stopped_{false};
     std::atomic<std::size_t> publish_calls_{0};
     mutable std::atomic<std::size_t> encode_calls_{0};
@@ -566,6 +577,30 @@ protected:
     {
         const persistence::SqliteMessageStore store{store_options()};
         return store.peek(10'000);
+    }
+
+    // Payloads of the store file's messages, in order; only while no runtime holds it.
+    [[nodiscard]] std::vector<std::string> stored_payloads() const
+    {
+        std::vector<std::string> payloads;
+        for (const auto& message : stored_messages()) {
+            payloads.push_back(message.payload);
+        }
+        return payloads;
+    }
+
+    // Death-test body: replays a 3-message backlog, lets the broker acknowledge the first two and
+    // holds the third, then dies before the replay batch is acknowledged in the store. Exit code
+    // 0 only if it got that far.
+    [[noreturn]] void crash_after_two_pubacks()
+    {
+        make_runtime();
+        publisher().close_gate_after(2);
+        start();
+        connect();
+        const bool held = eventually([&] { return publisher().started() == 3; });
+        const bool unacknowledged = stats().delivered == 2 && stats().backlog_messages == 3;
+        std::_Exit(held && unacknowledged ? 0 : 1);
     }
 
     void start() { runtime_->start(); }
@@ -1150,7 +1185,12 @@ TEST_F(StoreForwardRuntime, DropOldestKeepsTheNewestPointsWithinTheStoreLimit)
 
 TEST_F(StoreForwardRuntime, RejectNewKeepsTheOldestPointsWithinTheStoreLimit)
 {
-    make_runtime({.max_messages = 3, .overflow = persistence::OverflowPolicy::RejectNew});
+    RuntimeSetup setup{.max_messages = 3, .overflow = persistence::OverflowPolicy::RejectNew};
+    // One spill of all five points, triggered by size rather than by the clock: otherwise a slow
+    // fire_all() splits them into two batches, and only the first rejection is logged (by design).
+    setup.store_forward.spill_batch = 5;
+    setup.store_forward.spill_interval = 10s;
+    make_runtime(setup);
     start();
     fire_all({0, 1, 2, 3, 4});
     ASSERT_TRUE(eventually([&] { return stats().store_rejected == 2; }));
@@ -1211,6 +1251,23 @@ TEST_F(StoreForwardRuntime, InterruptedReplayIsPublishedAgainByTheNextRun)
     connect();
     ASSERT_TRUE(eventually([&] { return stats().delivered == 3; }));
     EXPECT_EQ(delivered_values(publisher()), (std::vector<double>{0, 1, 2}));
+}
+
+// At-least-once across a crash: the broker acknowledged (PUBACK) the first replayed messages, but
+// the process died before the store acknowledge, which runs once per replay batch (D5). The next
+// run publishes them again (duplicates, at most replay_batch), and loses none.
+TEST_F(StoreForwardRuntime, CrashAfterPubackBeforeTheStoreAcknowledgeRepublishesTheMessages)
+{
+    prefill({{kPressure, "a"}, {kPressure, "b"}, {kPressure, "c"}});
+    EXPECT_EXIT(crash_after_two_pubacks(), ::testing::ExitedWithCode(0), "");
+
+    EXPECT_EQ(stored_payloads(), (std::vector<std::string>{"a", "b", "c"}));
+    make_runtime();
+    start();
+    connect();
+    ASSERT_TRUE(
+        eventually([&] { return stats().delivered == 3 && stats().backlog_messages == 0; }));
+    EXPECT_EQ(payloads_of(publisher().attempts()), (std::vector<std::string>{"a", "b", "c"}));
 }
 
 TEST_F(StoreForwardRuntime, ShutdownInStoreAndForwardModeStoresWithoutReplaying)

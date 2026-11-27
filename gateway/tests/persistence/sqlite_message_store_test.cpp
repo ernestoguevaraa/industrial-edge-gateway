@@ -2,11 +2,13 @@
 
 #include <gtest/gtest.h>
 #include <sqlite3.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -895,6 +897,88 @@ TEST_F(SqliteMessageStoreTest, FailedWriteRollsBackTheWholeBatchAndItsEvictions)
     EXPECT_EQ(payloads_of(store->peek(10)), (std::vector<std::string>{"c", "d", "e"}));
     EXPECT_EQ(store->stats().evicted, 2U);
     EXPECT_EQ(store->stats().messages, 3U);
+}
+
+// Limits the size of every file this process writes (RLIMIT_FSIZE), so that SQLite's own writes
+// fail with a real I/O error (EFBIG: SQLITE_IOERR_WRITE) instead of an injected SQL error. Restores
+// the limit and SIGXFSZ (ignored meanwhile, otherwise it terminates the process) on destruction.
+class FileSizeLimit
+{
+public:
+    explicit FileSizeLimit(std::uintmax_t bytes) : previous_handler_(std::signal(SIGXFSZ, SIG_IGN))
+    {
+        ::getrlimit(RLIMIT_FSIZE, &previous_);
+        rlimit limited = previous_;
+        limited.rlim_cur = static_cast<rlim_t>(bytes);
+        ::setrlimit(RLIMIT_FSIZE, &limited);
+    }
+    ~FileSizeLimit()
+    {
+        ::setrlimit(RLIMIT_FSIZE, &previous_);
+        static_cast<void>(std::signal(SIGXFSZ, previous_handler_));
+    }
+    FileSizeLimit(const FileSizeLimit&) = delete;
+    FileSizeLimit& operator=(const FileSizeLimit&) = delete;
+    FileSizeLimit(FileSizeLimit&&) = delete;
+    FileSizeLimit& operator=(FileSizeLimit&&) = delete;
+
+private:
+    rlimit previous_{};
+    void (*previous_handler_)(int);
+};
+
+// Size of the store's largest file (database or write-ahead log).
+std::uintmax_t largest_store_file(const std::filesystem::path& database)
+{
+    std::error_code no_wal;
+    const auto wal = std::filesystem::file_size(database.string() + "-wal", no_wal);
+    return std::max(std::filesystem::file_size(database), no_wal ? std::uintmax_t{0} : wal);
+}
+
+// Writes `batch` while no file may grow by more than 64 KiB; the write must fail with a real I/O
+// error and change nothing.
+void expect_failed_write_changes_nothing(SqliteMessageStore& store,
+                                         const std::filesystem::path& database,
+                                         std::span<const NewMessage> batch)
+{
+    const auto before = store.stats();
+    const auto backlog = payloads_of(store.peek(100));
+    const FileSizeLimit limit{largest_store_file(database) + std::uintmax_t{64} * 1024};
+    try {
+        store.enqueue_batch(batch);
+        ADD_FAILURE() << "expected StoreError Io";
+    } catch (const StoreError& error) {
+        EXPECT_EQ(error.kind(), StoreErrorKind::Io) << error.what();
+    }
+    EXPECT_EQ(store.stats(), before);
+    EXPECT_EQ(payloads_of(store.peek(100)), backlog);
+}
+
+// The runtime retries a failed store on the same handle (MemoryOnly, D11), so a write that fails
+// with a real I/O error (disk full or failing) must leave the handle usable once writes succeed
+// again. The batch is larger than SQLite's page cache, so the failure happens while pages are
+// spilled to the write-ahead log in the middle of the inserts, not only at COMMIT.
+TEST_F(SqliteMessageStoreTest, RealWriteFailureRollsBackAndTheSameHandleRecovers)
+{
+    const std::string payload(4096, 'x');
+    const std::vector<NewMessage> large(
+        1000, NewMessage{.topic = "t", .payload = payload, .created_at = at_ms(2)});
+    const auto roomy = options(10'000, 64'000'000); // no eviction: every message must be there
+    StoreStats expected;
+    {
+        SqliteMessageStore store{roomy};
+        store.enqueue_batch(batch_of({"a", "b", "c"}));
+        expect_failed_write_changes_nothing(store, path(), large);
+        // Writes succeed again: the same handle stores the whole batch.
+        EXPECT_EQ(store.enqueue_batch(large).size(), large.size());
+        expected = store.stats();
+    }
+    EXPECT_EQ(expected.messages, 1003U);
+    // The file matches the counters: nothing of the failed batch, all of the retried one.
+    const SqliteMessageStore reopened{roomy};
+    EXPECT_EQ(reopened.stats().messages, expected.messages);
+    EXPECT_EQ(reopened.stats().bytes, expected.bytes);
+    EXPECT_EQ(payloads_of(reopened.peek(3)), (std::vector<std::string>{"a", "b", "c"}));
 }
 
 TEST_F(SqliteMessageStoreTest, CommittedBatchSurvivesAProcessCrash)

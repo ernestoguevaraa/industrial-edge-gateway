@@ -164,8 +164,10 @@ amend D4, D8, D9 and D10 where noted.
 - **Risk.** While MemoryOnly and connected, live data may overtake the stored backlog (strict FIFO
   is not kept during a store failure). Live points dropped after a retryable failure in MemoryOnly
   are counted in `memory_only_dropped` (post-review amendment), so the summary can report them as
-  losses without treating every retried publish as one. After Io or Corrupt the handle may stay unusable until a
-  restart; the error is logged once per failure streak and counted in the summary.
+  losses without treating every retried publish as one. A write that fails with an I/O error
+  (disk full or failing) leaves the handle usable once writes succeed again (verified in audit
+  3.2, §7.4). After Corrupt the handle may stay unusable until a restart; the error is logged once
+  per failure streak and counted in the summary.
 
 ### D12. Counter semantics
 
@@ -619,7 +621,7 @@ Consumer behavior once `draining_` is set:
 | Outcome | Disposition | Live point (Direct) | Stored message (replay) |
 |---|---|---|---|
 | `Delivered` | — | count | acknowledge (batched, D5); `replayed` |
-| `NotConnected` | Retryable | store; wait for `Connected` | keep; `record_attempt`; wait for `Connected` |
+| `NotConnected` | Retryable | store; backoff, reset by the next `Connected` | keep; backoff, reset by the next `Connected` (not recorded, D17) |
 | `Unavailable` | Retryable | store; backoff | keep; backoff (not recorded, D17) |
 | `Timeout`, `Rejected`+`Retryable`, threw | Retryable | store; `record_attempt`; backoff | keep; `record_attempt`; backoff; at `max_attempts` delete as permanent (D17) |
 | `Stopped` | Retryable (shutdown only) | store; exit (§6.3) | keep; exit |
@@ -646,6 +648,34 @@ error="..." action="memory-only; retry in <ms> ms"` (error level, first per fail
 will be published again later (duplicates, never loss). A failed `enqueue_batch` keeps `pending`
 in memory (nothing was written: the batch is atomic). Never rethrown, never fatal; the consumer
 loop's existing catch (`event=consumer_failed`) remains a last resort only.
+
+### 7.4 Data loss, duplicates and reordering allowed by design
+
+At-least-once starts when a message is **committed to the store**. Before that (memory queue,
+`pending`, the point being published in Direct mode) the guarantee is MVP 2's: best effort, in
+memory. Audit 3.2 verified the store side with real I/O errors (`RLIMIT_FSIZE`, failures both at
+`COMMIT` and in the middle of a batch larger than the page cache): the transaction is rolled back,
+no counter moves, and the same handle accepts writes again once the disk does, which is what
+MemoryOnly's retry (D11) relies on.
+
+| Where the data is | Event | Effect | Counted in |
+|---|---|---|---|
+| memory queue, `pending`, Direct-mode publish | crash, `kill -9`, power loss | lost (never durable; `pending` holds at most `spill_batch` points or `spill_interval`, D6) | — |
+| memory queue | full (disconnected in MemoryOnly, or producers faster than the consumer) | oldest point dropped | `queue_dropped` |
+| store with `sync: normal` | power loss or OS crash | the most recent committed transactions | — |
+| store full, `drop_oldest` (also at open with lower limits) | new message | oldest stored message dropped | `store_evicted` |
+| store full (`reject_new`) or message larger than `max_bytes` | new message | new message dropped | `store_rejected` |
+| any | `InvalidPoint`, `encode()` error, `Rejected`+`Permanent` below the pause threshold (D19) | dropped | `permanent_dropped` (+ `invalid_point`) |
+| any | `max_attempts` attempts that reached the broker or may have (D17) | dropped, although a `Timeout` may in fact have been delivered | `permanent_dropped` |
+| live point in MemoryOnly | retryable failure | dropped after one attempt (MVP 2) | `memory_only_dropped` |
+| `pending` and queue at shutdown | store unavailable | dropped | `shutdown_dropped` |
+| store file corrupt or of another schema | startup | moved aside, not deleted (D18); the gateway starts empty | `event=store_quarantined` |
+
+Duplicates (never a loss): a retry after `Timeout` (outcome unknown); a crash, or a failed
+`acknowledge` followed by a crash, after `PUBACK` but before the store acknowledge (at most
+`replay_batch` messages, D5); a publish interrupted by shutdown. Order: strict FIFO except in
+MemoryOnly, where live points may overtake the stored backlog (D11); evictions leave gaps but
+never reorder.
 
 ## 8. Configuration schema
 
