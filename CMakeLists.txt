@@ -20,6 +20,8 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 option(GATEWAY_BUILD_TESTS "Build unit tests" ON)
 option(GATEWAY_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
 option(GATEWAY_ENABLE_CLANG_TIDY "Run clang-tidy on project sources during the build" OFF)
+# Benchmarks of the store-and-forward path (docs/MVP3_PERFORMANCE.md); not tests, not run by CTest or CI.
+option(GATEWAY_BUILD_BENCHMARKS "Build the ieg-store-bench benchmark executable" OFF)
 
 list(APPEND CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
 include(CompilerWarnings)

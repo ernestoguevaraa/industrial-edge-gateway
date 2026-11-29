@@ -15,6 +15,8 @@ jobs:
   build-test:
     name: ${{ matrix.compiler.name }} / ${{ matrix.build_type }}
     runs-on: ubuntu-24.04
+    # Bounds a hung build or test run (a full run takes well under 20 minutes).
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -25,15 +27,18 @@ jobs:
     env:
       CC: ${{ matrix.compiler.cc }}
       CXX: ${{ matrix.compiler.cxx }}
+      # A missing integration dependency fails the integration tests instead of skipping them.
+      IEG_REQUIRE_INTEGRATION: "1"
     steps:
       - uses: actions/checkout@v5
 
       - name: Install build dependencies
         # libmbedtls-dev: required by the official open62541 amalgamation (see cmake/Dependencies.cmake).
         # libmodbus-dev: libmodbus 3.1.10 for the Modbus TCP client (pinned by version check in CMake).
+        # libsqlite3-dev: SQLite (>= 3.35) for the persistent message store (MVP 3).
         # mosquitto: broker binary for the MQTT publisher integration tests.
         run: |
-          sudo apt-get update && sudo apt-get install -y ninja-build libmbedtls-dev libmodbus-dev mosquitto
+          sudo apt-get update && sudo apt-get install -y ninja-build libmbedtls-dev libmodbus-dev libsqlite3-dev mosquitto
           echo "IEG_MOSQUITTO=/usr/sbin/mosquitto" >> "$GITHUB_ENV"
 
       - uses: actions/setup-python@v7
@@ -46,6 +51,11 @@ jobs:
           "$RUNNER_TEMP/simvenv/bin/pip" install -r simulator/requirements.txt
           echo "IEG_SIMULATOR_PYTHON=$RUNNER_TEMP/simvenv/bin/python" >> "$GITHUB_ENV"
 
+      - name: Check integration test prerequisites
+        # Fails fast if Mosquitto or the simulator interpreter is unusable, or if
+        # IEG_REQUIRE_INTEGRATION is not 1 (scripts/ci/check-integration-prereqs.sh).
+        run: scripts/ci/check-integration-prereqs.sh
+
       - name: Configure
         run: >
           cmake -S . -B build -G Ninja
@@ -56,7 +66,47 @@ jobs:
         run: cmake --build build --parallel
 
       - name: Test
-        run: ctest --test-dir build --output-on-failure
+        # 120 s per test: about six times the slowest test (18.6 s). CTest kills the process tree
+        # of a test that times out; the helper processes of the integration tests also die with
+        # their test process (gateway/tests/integration/child_process.hpp).
+        run: ctest --test-dir build --output-on-failure --timeout 120
+
+  sanitizers:
+    name: sanitizer / ${{ matrix.sanitizer }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # asan: AddressSanitizer + UndefinedBehaviorSanitizer + LeakSanitizer.
+        # tsan: ThreadSanitizer with third-party-only suppressions (scripts/ci/tsan-suppressions.txt).
+        sanitizer: [asan, tsan]
+    env:
+      CC: gcc
+      CXX: g++
+      IEG_REQUIRE_INTEGRATION: "1"
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y ninja-build libmbedtls-dev libmodbus-dev libsqlite3-dev mosquitto
+          echo "IEG_MOSQUITTO=/usr/sbin/mosquitto" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install simulator for integration tests
+        run: |
+          python -m venv "$RUNNER_TEMP/simvenv"
+          "$RUNNER_TEMP/simvenv/bin/pip" install -r simulator/requirements.txt
+          echo "IEG_SIMULATOR_PYTHON=$RUNNER_TEMP/simvenv/bin/python" >> "$GITHUB_ENV"
+
+      - name: Build and test with ${{ matrix.sanitizer }}
+        # Same command as for local reproduction; fails on any sanitizer report, skipped
+        # integration test (prerequisites are checked first) or test over 120 s.
+        run: scripts/ci/sanitizer-tests.sh ${{ matrix.sanitizer }} build
 
   simulator:
     name: simulator (Python 3.12)
@@ -133,6 +183,32 @@ jobs:
         # shutdown (scripts/compose-mvp2-smoke-test.sh).
         run: scripts/compose-mvp2-smoke-test.sh
 
+  compose-demo-mvp3:
+    name: Compose MVP 3 store-and-forward smoke test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Run MVP 3 Compose smoke test
+        # Plant simulator + gateway with its SQLite store in a named volume + Mosquitto
+        # (compose.persistence.yaml): normal publishing; Mosquitto stopped while telemetry is
+        # stored; gateway recreated (same volume) with the broker still down, backlog preserved;
+        # Mosquitto back: every stored message published with identical topic and payload, in
+        # FIFO order, before newer data; empty store afterwards; clean SIGTERM stops and an
+        # integrity-checked reopen (scripts/compose-mvp3-smoke-test.sh).
+        env:
+          IEG_SMOKE_ARTIFACTS: ${{ runner.temp }}/mvp3-smoke
+        run: scripts/compose-mvp3-smoke-test.sh
+
+      - name: Upload store snapshots and captures
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mvp3-smoke-artifacts
+          path: ${{ runner.temp }}/mvp3-smoke
+          if-no-files-found: ignore
+
   format:
     name: clang-format
     runs-on: ubuntu-24.04
@@ -152,7 +228,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: Install tools
-        run: sudo apt-get update && sudo apt-get install -y ninja-build clang-tidy-18 libmbedtls-dev libmodbus-dev
+        run: sudo apt-get update && sudo apt-get install -y ninja-build clang-tidy-18 libmbedtls-dev libmodbus-dev libsqlite3-dev
       - name: Configure
         run: >
           cmake -S . -B build -G Ninja

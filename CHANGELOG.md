@@ -1,6 +1,105 @@
 # Changelog
 
-## v0.2.0 — MVP 2: Modbus TCP acquisition (release candidate, not yet tagged)
+## v0.3.0 — MVP 3: SQLite store-and-forward (release candidate, not yet tagged)
+
+Release notes and upgrade guide: [RELEASE_NOTES_v0.3.0.md](RELEASE_NOTES_v0.3.0.md). Design,
+decisions and tests: [docs/MVP3_STORE_AND_FORWARD_DESIGN.md](docs/MVP3_STORE_AND_FORWARD_DESIGN.md);
+operation: [docs/RUNBOOK.md](docs/RUNBOOK.md) section 18; measurements:
+[docs/MVP3_PERFORMANCE.md](docs/MVP3_PERFORMANCE.md).
+
+### Added
+
+- **Store-and-forward** (optional, `persistence:` YAML section, disabled by default). While the
+  MQTT broker is unreachable, or a publish fails in a retryable way, telemetry is written to a
+  local SQLite file and published later, oldest first and byte-identical (same topic, JSON and
+  timestamps), also after a gateway restart. New points are published only after the backlog
+  (strict FIFO). At-least-once: a stored message is deleted only after `Delivered`. Store writes
+  are batched (up to 500 points, at most about one write per second during an outage);
+  acknowledges are batched (up to 100 delivered messages).
+- Retryable publish failures are retried with backoff (500 ms up to 30 s, reset by a new
+  connection). A stored message is dropped after 10 failed attempts that reached the broker
+  (`Timeout`, retryable rejection); `NotConnected`/`Unavailable` do not count. Permanent failures
+  drop the message; 10 consecutive permanent broker rejections pause the replay instead (retried
+  every 30 s, nothing dropped while paused).
+- Store errors at run time (disk full, I/O) never stop the gateway: it continues without the store
+  (MVP 2 behavior) and retries it with backoff (1 s up to 60 s). At startup a corrupt or foreign
+  store file (or one of a newer schema version) is moved aside to
+  `<path>.quarantined-<timestamp>` and replaced by an empty store; any other open failure (missing
+  directory, permissions, file held by another instance) is a startup error (exit code 2).
+- At shutdown, points that were not delivered within the drain timeout are written to the store
+  instead of being dropped.
+- **Persistent message store** (`ieg::persistence::SqliteMessageStore`, target
+  `gateway_persistence`) behind the new `IMessageStore` interface: a bounded FIFO of outgoing
+  messages (topic + payload) in a local SQLite file (`pending_messages` table; ids give the FIFO
+  order and are never reused). Enqueue, batch enqueue (one transaction, same outcome as the single
+  enqueues, all or nothing on a write error), peek (with a resume point), acknowledge, per-message
+  attempt counter, message and byte limits with `DropOldest`/`RejectNew` overflow policies, WAL
+  journal with selectable `synchronous` level, recovery of the backlog after restart or crash,
+  integrity check, schema versioning, an exclusive file lock and `quarantine_store_file()`.
+- Configuration: `persistence.enabled` (unquoted boolean), `path` (required when enabled),
+  `max_messages` (1–100000000, default 100000), `max_bytes` (1 KiB–1 TiB, default 64 MiB),
+  `overflow` (`drop_oldest` | `reject_new`) and `sync` (`full` | `normal`); every key is validated
+  even when disabled. Example: `configs/gateway.persistence.example.yaml`.
+- Observability: `RuntimeStats` gains `stored`, `replayed`, `store_evicted`, `store_rejected`,
+  `store_errors`, `permanent_dropped`, `memory_only_dropped`, `backlog_messages` and
+  `backlog_bytes`; with persistence,
+  the summary line adds them and `mode=direct|store_forward|paused|memory_only`, `event=started`
+  adds `persistence=enabled backlog_messages=N`, `event=stopped` adds `stored`, `replayed`,
+  `permanent_dropped`, `memory_only_dropped` and `backlog_messages`, and new events report the store and the
+  store-and-forward transitions (`store_opened`, `store_quarantined`, `store_forward_enter`,
+  `store_forward_exit`, `store_error`, `store_recovered`, `store_full`, `store_rejected`,
+  `replay_paused`, `replay_resumed`, `message_dropped`, `shutdown_not_stored`).
+- Demo: `compose.persistence.yaml` (MVP 1 demo with persistence and a named volume for the store).
+- Tests: runtime store-and-forward unit tests with a scriptable publisher and a fault-injecting
+  store, factory tests, batch-enqueue and quarantine tests, configuration tests, Mosquitto tests of
+  `publish_encoded()`, and end-to-end tests across a broker outage (through a TCP proxy) and a
+  gateway restart.
+- `docs/DEV_ENVIRONMENT.md`: a build and test environment without root or GitHub access.
+- Build prerequisite: `libsqlite3-dev` (SQLite >= 3.35, checked by CMake).
+- CI: AddressSanitizer + UndefinedBehaviorSanitizer + LeakSanitizer and ThreadSanitizer jobs over
+  the complete test suite (`scripts/ci/sanitizer-tests.sh`, reproducible locally; TSan
+  suppressions for third-party reports only, each justified in
+  `scripts/ci/tsan-suppressions.txt`); the Compose smoke test of the persistence demo
+  (`scripts/compose-mvp3-smoke-test.sh`, job `compose-demo-mvp3`), which checks the SQLite store
+  itself across a broker outage and a gateway recreation; a CTest timeout (120 s per test) and job
+  timeouts.
+- Benchmarks of the store-and-forward path (`-DGATEWAY_BUILD_BENCHMARKS=ON`, off by default; not
+  run by CTest or CI): `gateway/bench/store_bench.cpp`, `bench/run-store-bench.sh`,
+  `bench/e2e-replay.sh`, `bench/report.py`; results in `docs/MVP3_PERFORMANCE.md`, sizing in
+  RUNBOOK 18.2a.
+
+### Changed
+
+- `ITelemetryPublisher` gains `encode(point)` (destination and payload, or an error) and
+  `publish_encoded(destination, payload)`; `publish(point)` is specified as both together
+  ([ADR-004](docs/adr/004-publish-pre-encoded-messages.md)). Source-incompatible for other
+  implementations of the interface. `MqttPublisher` validates pre-encoded topic names.
+- `GatewayRuntime` has a constructor that takes an `IMessageStore`; `make_gateway_runtime()`
+  opens the store from the configuration. `RuntimeOptions` gains `store_forward` (batch sizes,
+  intervals, backoff, attempt cap and pause threshold; not configurable from YAML).
+- The gateway executable links SQLite (shared), also when persistence is disabled. The runtime
+  image installs `libsqlite3-0` and provides `/var/lib/ieg` for the `gateway` user (created with an
+  explicit user group).
+- Without `persistence`, runtime behavior, stats values and log lines are unchanged.
+- CI: clang-tidy warnings in project code are errors (`WarningsAsErrors: '*'`); the integration
+  tests fail instead of skipping when `IEG_MOSQUITTO` or `IEG_SIMULATOR_PYTHON` is missing and
+  `IEG_REQUIRE_INTEGRATION=1` (set in CI, checked by `scripts/ci/check-integration-prereqs.sh`).
+- Tests: helper processes of the integration tests (simulator, broker, gateway) are killed with
+  their test process (`PR_SET_PDEATHSIG`) instead of outliving a crashed test.
+- `GatewayEndToEnd.StoreAndForwardBridgesABrokerOutageWithoutLossOrReordering` checks for loss by
+  counting (every point the gateway acquired reached the subscriber or the store) instead of a
+  2-second limit on gaps between source timestamps, which measured the simulator and OPC UA
+  sampling and failed intermittently (2 019 ms once) without any loss.
+
+### Fixed during the release audits
+
+- The end-to-end tests' TCP proxy read past its poll array for a connection accepted in the same
+  poll round (found by AddressSanitizer; could stall the proxy and the outage tests).
+- Intermittent test failures from reading runtime counters before the consumer had counted the
+  observed publish, and from a log assertion that depended on how a slow test split its points
+  into store batches.
+
+## v0.2.0 — MVP 2: Modbus TCP acquisition
 
 Release notes and upgrade guide: [RELEASE_NOTES_v0.2.0.md](RELEASE_NOTES_v0.2.0.md).
 

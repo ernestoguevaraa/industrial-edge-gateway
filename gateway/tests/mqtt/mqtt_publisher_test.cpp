@@ -1,5 +1,6 @@
 // Lifecycle tests for the real MqttPublisher without a broker (closed loopback port).
 
+#include "ieg/domain/telemetry_json.hpp"
 #include "ieg/mqtt/mqtt_publisher.hpp"
 #include "mqtt/status_recorder.hpp"
 
@@ -11,6 +12,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -19,6 +21,7 @@ namespace ieg::mqtt {
 namespace {
 
 using namespace std::chrono_literals;
+using namespace std::string_literals;
 using output::PublisherState;
 using output::PublishStatus;
 using testing::StatusRecorder;
@@ -221,6 +224,92 @@ TEST(MqttPublisher, StopFromStatusCallbackIsDetectedWithoutDeadlock)
     std::this_thread::sleep_for(150ms);
     EXPECT_EQ(recorder.total(), total);
     EXPECT_EQ(recorder.count(PublisherState::Disconnected), 1U);
+}
+
+// ---- encode() and publish_encoded() -----------------------------------------------------
+
+TEST(MqttPublisher, EncodeGivesTopicAndCompactJsonIndependentOfTheLifecycle)
+{
+    MqttPublisher publisher{options_for(closed_port())};
+    const auto point = sample_point();
+    const auto before_start = publisher.encode(point);
+    ASSERT_TRUE(before_start.ok()) << before_start.error;
+    EXPECT_EQ(before_start.message.destination, "industrial/site01/line01/press01/pressure");
+    EXPECT_EQ(before_start.message.payload, domain::to_json(point).dump());
+
+    StatusRecorder recorder;
+    publisher.start(recorder.callback());
+    EXPECT_EQ(publisher.encode(point), before_start); // deterministic, not connection-dependent
+    publisher.stop();
+    EXPECT_EQ(publisher.encode(point), before_start);
+}
+
+TEST(MqttPublisher, EncodeErrorIsThePublishInvalidPointDetail)
+{
+    MqttPublisher publisher{options_for(closed_port())};
+    StatusRecorder recorder;
+    publisher.start(recorder.callback());
+    auto bad_tag = sample_point();
+    bad_tag.tag = "bad/tag";
+    auto non_finite = sample_point();
+    non_finite.value = std::numeric_limits<double>::quiet_NaN();
+    for (const auto& point : {bad_tag, non_finite}) {
+        const auto encoded = publisher.encode(point);
+        EXPECT_FALSE(encoded.ok());
+        const auto published = publisher.publish(point);
+        EXPECT_EQ(published.status, PublishStatus::InvalidPoint);
+        EXPECT_EQ(published.detail, encoded.error);
+    }
+    publisher.stop();
+}
+
+TEST(MqttPublisher, PublishEncodedBeforeStartAndAfterStopReturnsStopped)
+{
+    MqttPublisher publisher{options_for(closed_port())};
+    EXPECT_EQ(publisher.publish_encoded("industrial/a/b", "{}").status, PublishStatus::Stopped);
+    // As with publish(), Stopped takes precedence over an invalid message.
+    EXPECT_EQ(publisher.publish_encoded("", "{}").status, PublishStatus::Stopped);
+    StatusRecorder recorder;
+    publisher.start(recorder.callback());
+    publisher.stop();
+    const auto result = publisher.publish_encoded("industrial/a/b", "{}");
+    EXPECT_EQ(result.status, PublishStatus::Stopped);
+    EXPECT_TRUE(result.retryable());
+}
+
+TEST(MqttPublisher, PublishEncodedWhileDisconnectedReturnsNotConnectedImmediately)
+{
+    MqttPublisher publisher{options_for(closed_port())};
+    StatusRecorder recorder;
+    publisher.start(recorder.callback());
+    ASSERT_TRUE(recorder.wait_for_count(PublisherState::Disconnected, 1, 10s));
+
+    const auto encoded = publisher.encode(sample_point());
+    const auto before = Clock::now();
+    const auto result =
+        publisher.publish_encoded(encoded.message.destination, encoded.message.payload);
+    EXPECT_LT(Clock::now() - before, 50ms);
+    EXPECT_EQ(result.status, PublishStatus::NotConnected);
+    EXPECT_TRUE(result.retryable());
+    // A valid topic name that make_topic() would never build is accepted as well.
+    EXPECT_EQ(publisher.publish_encoded("a//b", "x").status, PublishStatus::NotConnected);
+    publisher.stop();
+}
+
+TEST(MqttPublisher, PublishEncodedRejectsDestinationsThatAreNoTopicName)
+{
+    MqttPublisher publisher{options_for(closed_port())};
+    StatusRecorder recorder;
+    publisher.start(recorder.callback());
+    for (const std::string& bad :
+         {""s, "industrial/+/x"s, "industrial/#"s, "a\0b"s, "\xFF"s, std::string(65536, 't')}) {
+        SCOPED_TRACE(bad.substr(0, 16));
+        const auto result = publisher.publish_encoded(bad, "{}");
+        EXPECT_EQ(result.status, PublishStatus::InvalidPoint);
+        EXPECT_FALSE(result.retryable());
+        EXPECT_FALSE(result.detail.empty());
+    }
+    publisher.stop();
 }
 
 } // namespace

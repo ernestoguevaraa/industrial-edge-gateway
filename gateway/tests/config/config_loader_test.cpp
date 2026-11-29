@@ -1,3 +1,4 @@
+#include "config/config_test_support.hpp"
 #include "ieg/config/config_loader.hpp"
 
 #include <gmock/gmock.h>
@@ -64,17 +65,6 @@ std::string assets_with_node(std::string_view asset, std::string_view node_id, s
                        "      - node_id: \"{}\"\n"
                        "        tag: {}\n",
                        asset, node_id, tag);
-}
-
-std::vector<std::string> errors_for(const std::string& yaml)
-{
-    try {
-        (void)parse_config(yaml);
-    } catch (const ConfigError& error) {
-        return error.errors();
-    }
-    ADD_FAILURE() << "expected ConfigError for:\n" << yaml;
-    return {};
 }
 
 // --- valid configurations ---------------------------------------------------

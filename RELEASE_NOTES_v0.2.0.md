@@ -1,7 +1,7 @@
 # Industrial Edge Gateway v0.2.0 — MVP 2: Modbus TCP acquisition
 
-> **Status: release candidate.** These notes describe the content of PR #2
-> (`feature/mvp2-modbus-tcp`). The `v0.2.0` tag has not been created yet.
+> **Status: released.** Tag `v0.2.0` on commit `8562998` (the merge of PR #2,
+> `feature/mvp2-modbus-tcp`).
 
 v0.2.0 adds **Modbus TCP** as a second acquisition protocol next to OPC UA. Any number of Modbus
 TCP devices and the OPC UA server feed one bounded queue and one MQTT 5 publisher. OPC UA-only,

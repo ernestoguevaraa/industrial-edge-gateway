@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 
 // MQTT 5 implementation of ITelemetryPublisher (Eclipse Paho MQTT C, private dependency).
 // This header must never include Paho headers or expose MQTT library types.
@@ -52,6 +53,14 @@ public:
     // Also throws std::runtime_error if the MQTT client cannot be created (resource failure).
     void start(output::PublisherStatusCallback on_status) override;
     output::PublishResult publish(const domain::TelemetryPoint& point) override;
+    // destination = <topic_prefix>/<asset levels>/<tag>, payload = compact JSON. Callable on any
+    // thread, before start() and after stop().
+    [[nodiscard]] output::EncodeResult encode(const domain::TelemetryPoint& point) const override;
+    // `destination` must be a valid MQTT topic name (non-empty, valid UTF-8 without NUL, no
+    // wildcards, at most 65535 bytes); otherwise InvalidPoint. QoS 1, retain=false, like
+    // publish().
+    output::PublishResult publish_encoded(std::string_view destination,
+                                          std::string_view payload) override;
     // A publish() blocked waiting for its PUBACK returns Stopped promptly. stop() itself then
     // sends a bounded graceful DISCONNECT (at most 1 s) and destroys the MQTT client; destroying
     // the process's last Paho client also stops Paho's shared background threads, which

@@ -17,6 +17,12 @@ inline constexpr std::size_t kMaxTopicBytes = 65535;
 // leading/trailing slash, no empty level, no '+', '#' or NUL, valid UTF-8. Otherwise the reason.
 [[nodiscard]] std::string topic_prefix_error(std::string_view prefix);
 
+// Empty if `topic` can be published to: non-empty, at most kMaxTopicBytes, valid UTF-8 without
+// NUL, and no wildcard ('+' or '#'). Otherwise the reason. Empty levels (e.g. "a//b") are valid
+// MQTT topic names and accepted. For destinations that did not come from make_topic() in this
+// process (e.g. a stored backlog).
+[[nodiscard]] std::string topic_name_error(std::string_view topic);
+
 struct Topic
 {
     std::string name;  // valid only if error is empty

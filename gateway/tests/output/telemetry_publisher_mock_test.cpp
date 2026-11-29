@@ -59,6 +59,28 @@ TEST(TelemetryPublisherMock, ScriptedPublishResultsReachTheCaller)
     EXPECT_FALSE(results[3].retryable());
 }
 
+TEST(TelemetryPublisherMock, EncodeAndPublishEncodedReachTheCaller)
+{
+    StrictMock<testing::MockTelemetryPublisher> mock;
+    const EncodeResult encoded{
+        .message = {.destination = "industrial/a/b/c/pressure", .payload = R"({"value":1.0})"},
+        .error = {}};
+    EXPECT_CALL(mock, encode(Field(&domain::TelemetryPoint::tag, "pressure")))
+        .WillOnce(Return(encoded));
+    EXPECT_CALL(mock, publish_encoded("industrial/a/b/c/pressure", R"({"value":1.0})"))
+        .WillOnce(Return(PublishResult::of(PublishStatus::Delivered)));
+
+    ITelemetryPublisher& publisher = mock;
+    const auto result = publisher.encode(point("pressure", 1.0));
+    ASSERT_TRUE(result.ok());
+    EXPECT_TRUE(
+        publisher.publish_encoded(result.message.destination, result.message.payload).delivered());
+
+    const EncodeResult failed{.message = {}, .error = "cannot serialize point"};
+    EXPECT_FALSE(failed.ok());
+    EXPECT_NE(failed, result);
+}
+
 TEST(TelemetryPublisherMock, CapturedStatusCallbackDeliversTransitions)
 {
     StrictMock<testing::MockTelemetryPublisher> mock;

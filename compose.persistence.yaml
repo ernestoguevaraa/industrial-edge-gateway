@@ -1,0 +1,43 @@
+# MVP 3 demo stack: the MVP 1 demo (compose.yaml) with store-and-forward enabled.
+#
+# The gateway uses configs/gateway.persistence.example.yaml (persistence.path
+# /var/lib/ieg/store.db) and keeps its message store in the named volume gateway-store, so a
+# backlog survives gateway restarts and container recreation. Stop Mosquitto to watch telemetry
+# being stored, start it again to see the backlog published oldest first:
+#
+#   docker compose -f compose.persistence.yaml up --build -d --wait
+#   docker compose -f compose.persistence.yaml exec mosquitto mosquitto_sub -t 'industrial/#' -v
+#   docker compose -f compose.persistence.yaml stop mosquitto     # store_forward_enter
+#   docker compose -f compose.persistence.yaml start mosquitto    # replay, store_forward_exit
+#   docker compose -f compose.persistence.yaml logs edge-gateway | grep store_forward
+#   docker compose -f compose.persistence.yaml down               # add -v to delete the backlog
+#
+# DEMO ONLY, not a production security configuration (see compose.yaml). Uses the same default
+# host ports as the other demos; run one at a time (or set IEG_*_HOST_PORT).
+name: industrial-edge-gateway-mvp3
+
+services:
+  plant-simulator:
+    extends:
+      file: compose.yaml
+      service: plant-simulator
+
+  mosquitto:
+    extends:
+      file: compose.yaml
+      service: mosquitto
+
+  edge-gateway:
+    extends:
+      file: compose.yaml
+      service: edge-gateway
+    image: ieg/edge-gateway:mvp3
+    volumes:
+      # Replaces the MVP 1 configuration mounted at the same path.
+      - ./configs/gateway.persistence.example.yaml:/etc/ieg/gateway.yaml:ro
+      # A new named volume copies the image's /var/lib/ieg, including its owner (the gateway
+      # user), so the store is writable without root.
+      - gateway-store:/var/lib/ieg
+
+volumes:
+  gateway-store:

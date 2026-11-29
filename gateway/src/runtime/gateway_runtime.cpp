@@ -1,6 +1,8 @@
 #include "ieg/runtime/gateway_runtime.hpp"
 
 #include "ieg/core/telemetry_queue.hpp"
+#include "runtime/runtime_counters.hpp"
+#include "runtime/store_forward_consumer.hpp"
 #include "runtime/telemetry_mapping.hpp"
 
 #include <spdlog/spdlog.h>
@@ -27,12 +29,16 @@
 //  - adapter threads (acquisition source worker, publisher worker) invoke the callbacks below.
 //    Callbacks only map/timestamp/try_push (data) or update state and notify (status); they
 //    never log or block.
-//  - consumer thread: the only caller of publish(). Waits while the publisher is not connected.
+//  - consumer thread: the only caller of publish() (and, with a message store, of encode(),
+//    publish_encoded() and every store operation). Without a store it waits while the publisher
+//    is not connected; with a store, StoreForwardConsumer runs the loop instead.
 //  - monitor thread: logs connection transitions and periodic summaries outside the callbacks.
 
 namespace ieg::runtime {
 namespace {
 
+using detail::bump;
+using detail::load;
 using output::PublishResult;
 using output::PublishStatus;
 using Clock = std::chrono::steady_clock;
@@ -93,16 +99,6 @@ const char* to_string(output::PublisherState state) noexcept
     return "Unknown";
 }
 
-std::uint64_t load(const std::atomic<std::uint64_t>& counter) noexcept
-{
-    return counter.load(std::memory_order_relaxed);
-}
-
-void bump(std::atomic<std::uint64_t>& counter, std::uint64_t n = 1) noexcept
-{
-    counter.fetch_add(n, std::memory_order_relaxed);
-}
-
 } // namespace
 
 class GatewayRuntime::Impl
@@ -110,10 +106,12 @@ class GatewayRuntime::Impl
 public:
     Impl(const config::GatewayConfig& config,
          std::vector<std::unique_ptr<acquisition::IAcquisitionSource>> sources,
-         std::unique_ptr<output::ITelemetryPublisher> publisher, RuntimeOptions options)
+         std::unique_ptr<output::ITelemetryPublisher> publisher,
+         std::unique_ptr<persistence::IMessageStore> store, RuntimeOptions options)
         : table_(config), options_(options), queue_(options.queue_capacity),
           sources_(order_sources(table_, std::move(sources))), publisher_(std::move(publisher)),
-          item_counters_(table_.size()), source_events_(table_.sources().size()),
+          store_(std::move(store)), item_counters_(table_.size()),
+          source_events_(table_.sources().size()),
           broker_(config.mqtt.host + ":" + std::to_string(config.mqtt.port))
     {
         if (!publisher_) {
@@ -122,6 +120,34 @@ public:
         if (options_.drain_timeout <= std::chrono::milliseconds::zero() ||
             options_.report_interval <= std::chrono::milliseconds::zero()) {
             throw std::invalid_argument("GatewayRuntime timeouts must be positive");
+        }
+        if (store_) {
+            validate(options_.store_forward);
+            // Initial snapshot (owner thread, before any runtime thread exists); from start() on,
+            // only the consumer thread uses the store.
+            const auto store_stats = store_->stats();
+            counters_.backlog_messages.store(store_stats.messages, std::memory_order_relaxed);
+            counters_.backlog_bytes.store(store_stats.bytes, std::memory_order_relaxed);
+            counters_.store_evicted.store(store_stats.evicted, std::memory_order_relaxed);
+        }
+    }
+
+    static void validate(const StoreForwardOptions& options)
+    {
+        const auto zero = std::chrono::milliseconds::zero();
+        if (options.spill_batch == 0 || options.replay_batch == 0) {
+            throw std::invalid_argument(
+                "GatewayRuntime store-and-forward batch sizes must be >= 1");
+        }
+        if (options.spill_interval <= zero || options.retry_initial_delay <= zero ||
+            options.store_retry_initial_delay <= zero ||
+            options.retry_max_delay < options.retry_initial_delay ||
+            options.store_retry_max_delay < options.store_retry_initial_delay) {
+            throw std::invalid_argument("GatewayRuntime store-and-forward delays must be positive, "
+                                        "and each maximum at least its initial delay");
+        }
+        if (options.max_attempts < 0) {
+            throw std::invalid_argument("GatewayRuntime max_attempts must be >= 0");
         }
     }
 
@@ -189,10 +215,19 @@ public:
             shutdown_locked();
             throw;
         }
-        logger().info("event=started sources={} mqtt_broker={} items={} queue_capacity_points={} "
-                      "drain_timeout_ms={}",
-                      sources_.size(), broker_, table_.size(), options_.queue_capacity,
-                      options_.drain_timeout.count());
+        if (has_store_) {
+            logger().info("event=started sources={} mqtt_broker={} items={} "
+                          "queue_capacity_points={} drain_timeout_ms={} persistence=enabled "
+                          "backlog_messages={}",
+                          sources_.size(), broker_, table_.size(), options_.queue_capacity,
+                          options_.drain_timeout.count(),
+                          counters_.backlog_messages.load(std::memory_order_relaxed));
+        } else {
+            logger().info("event=started sources={} mqtt_broker={} items={} "
+                          "queue_capacity_points={} drain_timeout_ms={}",
+                          sources_.size(), broker_, table_.size(), options_.queue_capacity,
+                          options_.drain_timeout.count());
+        }
         for (const auto& source : table_.sources()) {
             logger().info("event=source_started source_id={} protocol={} target={} items={}",
                           source.source_id, source.protocol, source.target, source.items.size());
@@ -212,22 +247,32 @@ public:
 
     [[nodiscard]] RuntimeStats stats() const
     {
-        return RuntimeStats{.received = load(received_),
-                            .enqueued = load(enqueued_),
-                            .queue_dropped = load(queue_dropped_),
-                            .no_value = load(no_value_),
-                            .unknown_item = load(unknown_item_),
-                            .unknown_source = load(unknown_source_),
-                            .delivered = load(delivered_),
-                            .not_connected = load(not_connected_),
-                            .unavailable = load(unavailable_),
-                            .timeout = load(timeout_),
-                            .rejected = load(rejected_),
-                            .invalid_point = load(invalid_point_),
-                            .publish_errors = load(publish_errors_),
-                            .stopped_in_flight = load(stopped_in_flight_),
-                            .shutdown_dropped = load(shutdown_dropped_),
-                            .queue = queue_.stats()};
+        return RuntimeStats{.received = load(counters_.received),
+                            .enqueued = load(counters_.enqueued),
+                            .queue_dropped = load(counters_.queue_dropped),
+                            .no_value = load(counters_.no_value),
+                            .unknown_item = load(counters_.unknown_item),
+                            .unknown_source = load(counters_.unknown_source),
+                            .delivered = load(counters_.delivered),
+                            .not_connected = load(counters_.not_connected),
+                            .unavailable = load(counters_.unavailable),
+                            .timeout = load(counters_.timeout),
+                            .rejected = load(counters_.rejected),
+                            .invalid_point = load(counters_.invalid_point),
+                            .publish_errors = load(counters_.publish_errors),
+                            .stopped_in_flight = load(counters_.stopped_in_flight),
+                            .shutdown_dropped = load(counters_.shutdown_dropped),
+                            .queue = queue_.stats(),
+                            .stored = load(counters_.stored),
+                            .replayed = load(counters_.replayed),
+                            .store_evicted = load(counters_.store_evicted),
+                            .store_rejected = load(counters_.store_rejected),
+                            .store_errors = load(counters_.store_errors),
+                            .permanent_dropped = load(counters_.permanent_dropped),
+                            .memory_only_dropped = load(counters_.memory_only_dropped),
+                            .backlog_messages =
+                                counters_.backlog_messages.load(std::memory_order_relaxed),
+                            .backlog_bytes = load(counters_.backlog_bytes)};
     }
 
     [[nodiscard]] std::vector<ItemDiagnostics> item_diagnostics() const
@@ -312,27 +357,28 @@ private:
     void on_update(const acquisition::Update& update)
     {
         const auto edge_timestamp = detail::receipt_time(); // gateway receipt time, before enqueue
-        bump(received_);
+        bump(counters_.received);
         const detail::ItemBinding* binding = table_.find(update.source_id, update.item_id);
         if (binding == nullptr) {
             // Never published: an unknown source, or an item its source was not asked for.
-            bump(table_.source_index(update.source_id) ? unknown_item_ : unknown_source_);
+            bump(table_.source_index(update.source_id) ? counters_.unknown_item
+                                                       : counters_.unknown_source);
             return;
         }
         auto point = detail::make_point(*binding, update, edge_timestamp);
         if (!point) {
             item_counters_[table_.index_of(*binding)].record(update.native_status,
                                                              update.diagnostic);
-            bump(no_value_);
+            bump(counters_.no_value);
             return;
         }
         switch (queue_.try_push(std::move(*point))) {
         case core::PushResult::Enqueued:
-            bump(enqueued_);
+            bump(counters_.enqueued);
             break;
         case core::PushResult::EnqueuedDroppedOldest:
-            bump(enqueued_);
-            bump(queue_dropped_);
+            bump(counters_.enqueued);
+            bump(counters_.queue_dropped);
             break;
         case core::PushResult::Closed:
             break; // shutting down; producers are stopped before close(), so this is rare
@@ -343,7 +389,7 @@ private:
     {
         const auto index = table_.source_index(status.source_id);
         if (!index) {
-            bump(unknown_source_);
+            bump(counters_.unknown_source);
             return;
         }
         {
@@ -358,6 +404,9 @@ private:
         {
             const std::lock_guard lock(state_mutex_);
             publisher_connected_ = status.state == output::PublisherState::Connected;
+            if (publisher_connected_) {
+                ++publisher_connections_;
+            }
             record_event_locked(publisher_event_, to_string(status.state), status.detail);
         }
         state_cv_.notify_all();
@@ -377,7 +426,11 @@ private:
     void consume() noexcept
     {
         try {
-            consume_loop();
+            if (has_store_) {
+                store_forward_consumer().run();
+            } else {
+                consume_loop();
+            }
         } catch (const std::exception& error) {
             logger().error("event=consumer_failed error=\"{}\"", error.what());
         } catch (...) {
@@ -400,7 +453,7 @@ private:
                 state_cv_.wait(lock, [this] { return publisher_connected_ || draining_; });
                 if (!publisher_connected_) {
                     // Shutting down while disconnected: the held point was never attempted.
-                    bump(shutdown_dropped_, held ? 1U : 0U);
+                    bump(counters_.shutdown_dropped, held ? 1U : 0U);
                     return;
                 }
             }
@@ -423,7 +476,7 @@ private:
             try {
                 result = publisher_->publish(*point); // NOLINT(bugprone-unchecked-optional-access)
             } catch (const std::exception& error) {
-                bump(publish_errors_);
+                bump(counters_.publish_errors);
                 logger().error("event=publish_threw error=\"{}\"", error.what());
                 continue;
             }
@@ -432,6 +485,31 @@ private:
                 return; // the publisher was stopped (drain deadline); the rest stays queued
             }
         }
+    }
+
+    detail::StoreForwardConsumer store_forward_consumer()
+    {
+        return detail::StoreForwardConsumer{detail::ConsumerContext{
+            .queue = queue_,
+            .publisher = *publisher_,
+            .store = *store_,
+            .options = options_.store_forward,
+            .counters = counters_,
+            .mode = consumer_mode_,
+            .log = logger(),
+            .signals =
+                [this] {
+                    const std::lock_guard lock(state_mutex_);
+                    return detail::ConsumerSignals{.connected = publisher_connected_,
+                                                   .draining = draining_,
+                                                   .connections = publisher_connections_};
+                },
+            .wait_for_connection =
+                [this](std::chrono::milliseconds timeout) {
+                    std::unique_lock lock(state_mutex_);
+                    state_cv_.wait_for(lock, timeout,
+                                       [this] { return publisher_connected_ || draining_; });
+                }}};
     }
 
     [[nodiscard]] bool publisher_connected()
@@ -444,29 +522,29 @@ private:
     {
         switch (result.status) {
         case PublishStatus::Delivered:
-            bump(delivered_);
+            bump(counters_.delivered);
             if (failure_streak > 0) {
                 logger().info("event=publish_recovered failed_points={}", failure_streak);
                 failure_streak = 0;
             }
             return;
         case PublishStatus::Stopped:
-            bump(stopped_in_flight_);
+            bump(counters_.stopped_in_flight);
             return;
         case PublishStatus::NotConnected:
-            bump(not_connected_);
+            bump(counters_.not_connected);
             break;
         case PublishStatus::Unavailable:
-            bump(unavailable_);
+            bump(counters_.unavailable);
             break;
         case PublishStatus::Timeout:
-            bump(timeout_);
+            bump(counters_.timeout);
             break;
         case PublishStatus::Rejected:
-            bump(rejected_);
+            bump(counters_.rejected);
             break;
         case PublishStatus::InvalidPoint:
-            bump(invalid_point_);
+            bump(counters_.invalid_point);
             break;
         }
         if (failure_streak++ == 0) {
@@ -556,14 +634,21 @@ private:
             return s.not_connected + s.unavailable + s.timeout + s.rejected + s.invalid_point +
                    s.publish_errors;
         };
-        const std::uint64_t lost = (now.queue_dropped - last.queue_dropped) +
-                                   (now.no_value - last.no_value) + (failed(now) - failed(last));
-        logger().log(lost > 0 ? spdlog::level::warn : spdlog::level::debug,
-                     "event=telemetry_summary delivered={} enqueued={} queue_dropped={} "
-                     "no_value={} publish_failed={} queue_depth={} queue_high_watermark={}",
-                     now.delivered - last.delivered, now.enqueued - last.enqueued,
-                     now.queue_dropped - last.queue_dropped, now.no_value - last.no_value,
-                     failed(now) - failed(last), now.queue.size, now.queue.high_watermark);
+        const std::uint64_t dropped =
+            (now.queue_dropped - last.queue_dropped) + (now.no_value - last.no_value);
+        if (has_store_) {
+            // Failed publishes are retried from the store, not lost: the store summary uses the
+            // explicit loss counters instead.
+            log_store_forward_summary(now, last, dropped);
+        } else {
+            const std::uint64_t lost = dropped + (failed(now) - failed(last));
+            logger().log(lost > 0 ? spdlog::level::warn : spdlog::level::debug,
+                         "event=telemetry_summary delivered={} enqueued={} queue_dropped={} "
+                         "no_value={} publish_failed={} queue_depth={} queue_high_watermark={}",
+                         now.delivered - last.delivered, now.enqueued - last.enqueued,
+                         now.queue_dropped - last.queue_dropped, now.no_value - last.no_value,
+                         failed(now) - failed(last), now.queue.size, now.queue.high_watermark);
+        }
         for (std::size_t index = 0; index < table_.size(); ++index) {
             auto& counters = item_counters_[index];
             const auto total = load(counters.no_value);
@@ -582,6 +667,41 @@ private:
             counters.reported = total;
         }
         last = now;
+    }
+
+    // With a message store: the MVP 2 fields plus store-and-forward. WARN when anything was lost
+    // (`lost`: queue_dropped and no_value; failed publishes are not losses, they are retried) or
+    // the store failed in the interval.
+    void log_store_forward_summary(const RuntimeStats& now, const RuntimeStats& last,
+                                   std::uint64_t lost) const
+    {
+        const auto delta = [&](std::uint64_t RuntimeStats::*counter) {
+            return now.*counter - last.*counter;
+        };
+        const bool warn = lost > 0 || delta(&RuntimeStats::permanent_dropped) > 0 ||
+                          delta(&RuntimeStats::memory_only_dropped) > 0 ||
+                          delta(&RuntimeStats::store_evicted) > 0 ||
+                          delta(&RuntimeStats::store_rejected) > 0 ||
+                          delta(&RuntimeStats::store_errors) > 0;
+        const std::uint64_t failed =
+            delta(&RuntimeStats::not_connected) + delta(&RuntimeStats::unavailable) +
+            delta(&RuntimeStats::timeout) + delta(&RuntimeStats::rejected) +
+            delta(&RuntimeStats::invalid_point) + delta(&RuntimeStats::publish_errors);
+        logger().log(warn ? spdlog::level::warn : spdlog::level::debug,
+                     "event=telemetry_summary delivered={} enqueued={} queue_dropped={} "
+                     "no_value={} publish_failed={} queue_depth={} queue_high_watermark={} "
+                     "mode={} stored={} replayed={} store_evicted={} store_rejected={} "
+                     "store_errors={} permanent_dropped={} memory_only_dropped={} "
+                     "backlog_messages={} backlog_bytes={}",
+                     delta(&RuntimeStats::delivered), delta(&RuntimeStats::enqueued),
+                     delta(&RuntimeStats::queue_dropped), delta(&RuntimeStats::no_value), failed,
+                     now.queue.size, now.queue.high_watermark,
+                     detail::to_string(consumer_mode_.load(std::memory_order_relaxed)),
+                     delta(&RuntimeStats::stored), delta(&RuntimeStats::replayed),
+                     delta(&RuntimeStats::store_evicted), delta(&RuntimeStats::store_rejected),
+                     delta(&RuntimeStats::store_errors), delta(&RuntimeStats::permanent_dropped),
+                     delta(&RuntimeStats::memory_only_dropped), now.backlog_messages,
+                     now.backlog_bytes);
     }
 
     // ---- Shutdown -------------------------------------------------------------------------------
@@ -625,7 +745,10 @@ private:
         while (queue_.pop_for(std::chrono::milliseconds::zero())) {
             ++remaining; // never attempted
         }
-        bump(shutdown_dropped_, remaining);
+        bump(counters_.shutdown_dropped, remaining);
+        // The consumer has finished with the store: close it (a clean close checkpoints the
+        // write-ahead log), so the file can be reopened as soon as stop() returns.
+        store_.reset();
 
         {
             const std::lock_guard lock(state_mutex_);
@@ -636,11 +759,22 @@ private:
             monitor_.join();
         }
         const auto final_stats = stats();
-        logger().info("event=stopped delivered={} received={} queue_dropped={} no_value={} "
-                      "stopped_in_flight={} shutdown_dropped={}",
-                      final_stats.delivered, final_stats.received, final_stats.queue_dropped,
-                      final_stats.no_value, final_stats.stopped_in_flight,
-                      final_stats.shutdown_dropped);
+        if (has_store_) {
+            logger().info("event=stopped delivered={} received={} queue_dropped={} no_value={} "
+                          "stopped_in_flight={} shutdown_dropped={} stored={} replayed={} "
+                          "permanent_dropped={} memory_only_dropped={} backlog_messages={}",
+                          final_stats.delivered, final_stats.received, final_stats.queue_dropped,
+                          final_stats.no_value, final_stats.stopped_in_flight,
+                          final_stats.shutdown_dropped, final_stats.stored, final_stats.replayed,
+                          final_stats.permanent_dropped, final_stats.memory_only_dropped,
+                          final_stats.backlog_messages);
+        } else {
+            logger().info("event=stopped delivered={} received={} queue_dropped={} no_value={} "
+                          "stopped_in_flight={} shutdown_dropped={}",
+                          final_stats.delivered, final_stats.received, final_stats.queue_dropped,
+                          final_stats.no_value, final_stats.stopped_in_flight,
+                          final_stats.shutdown_dropped);
+        }
     }
 
     // Stops every source whose start() was attempted. With several sources they are stopped
@@ -678,29 +812,22 @@ private:
     core::TelemetryQueue queue_;
     std::vector<std::unique_ptr<acquisition::IAcquisitionSource>> sources_; // as table_.sources()
     std::unique_ptr<output::ITelemetryPublisher> publisher_;
+    // Used only by the consumer thread (StoreForwardConsumer); null without persistence. Closed
+    // by shutdown_locked() after the consumer was joined.
+    std::unique_ptr<persistence::IMessageStore> store_;
     std::vector<ItemCounters> item_counters_; // indexed by ItemTable::index_of()
     std::vector<StatusEvent> source_events_;  // guarded by state_mutex_, as table_.sources()
     const std::string broker_;
 
-    std::atomic<std::uint64_t> received_{0};
-    std::atomic<std::uint64_t> enqueued_{0};
-    std::atomic<std::uint64_t> queue_dropped_{0};
-    std::atomic<std::uint64_t> no_value_{0};
-    std::atomic<std::uint64_t> unknown_item_{0};
-    std::atomic<std::uint64_t> unknown_source_{0};
-    std::atomic<std::uint64_t> delivered_{0};
-    std::atomic<std::uint64_t> not_connected_{0};
-    std::atomic<std::uint64_t> unavailable_{0};
-    std::atomic<std::uint64_t> timeout_{0};
-    std::atomic<std::uint64_t> rejected_{0};
-    std::atomic<std::uint64_t> invalid_point_{0};
-    std::atomic<std::uint64_t> publish_errors_{0};
-    std::atomic<std::uint64_t> stopped_in_flight_{0};
-    std::atomic<std::uint64_t> shutdown_dropped_{0};
+    detail::RuntimeCounters counters_;
+    std::atomic<detail::ConsumerMode> consumer_mode_{detail::ConsumerMode::Direct};
+    // Immutable; other threads (monitor) test this, never store_, which stop() resets.
+    const bool has_store_{store_ != nullptr};
 
     // Guarded by state_mutex_ (shared by the consumer, the monitor and the status callbacks).
     std::mutex state_mutex_;
     std::condition_variable state_cv_;
+    std::uint64_t publisher_connections_{0}; // Connected transitions so far
     bool publisher_connected_{false};
     bool draining_{false};
     bool monitor_stop_{false};
@@ -733,7 +860,16 @@ GatewayRuntime::GatewayRuntime(
     const config::GatewayConfig& config,
     std::vector<std::unique_ptr<acquisition::IAcquisitionSource>> sources,
     std::unique_ptr<output::ITelemetryPublisher> publisher, RuntimeOptions options)
-    : impl_(std::make_unique<Impl>(config, std::move(sources), std::move(publisher), options))
+    : GatewayRuntime(config, std::move(sources), std::move(publisher), nullptr, options)
+{}
+
+GatewayRuntime::GatewayRuntime(
+    const config::GatewayConfig& config,
+    std::vector<std::unique_ptr<acquisition::IAcquisitionSource>> sources,
+    std::unique_ptr<output::ITelemetryPublisher> publisher,
+    std::unique_ptr<persistence::IMessageStore> store, RuntimeOptions options)
+    : impl_(std::make_unique<Impl>(config, std::move(sources), std::move(publisher),
+                                   std::move(store), options))
 {}
 
 GatewayRuntime::GatewayRuntime(const config::GatewayConfig& config,

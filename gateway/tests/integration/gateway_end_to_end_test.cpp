@@ -2,34 +2,38 @@
 // deterministic in-process Modbus TCP server and a real Mosquitto broker. Skipped unless both
 // IEG_SIMULATOR_PYTHON and IEG_MOSQUITTO are set.
 
+#include "integration/child_process.hpp"
 #include "integration/mosquitto_process.hpp"
 #include "integration/mqtt_test_subscriber.hpp"
 #include "integration/simulator_process.hpp"
+#include "integration/tcp_proxy.hpp"
 #include "modbus/modbus_test_server.hpp"
 
-#include <fcntl.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
-#include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <csignal>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <initializer_list>
 #include <map>
 #include <memory>
 #include <optional>
+#include <regex>
 #include <set>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
 
-// POSIX process environment for posix_spawn.
+// POSIX process environment, passed to the spawned gateway.
 // NOLINTNEXTLINE(readability-redundant-declaration,cppcoreguidelines-avoid-non-const-global-variables)
 extern char** environ;
 
@@ -250,18 +254,7 @@ public:
         std::string binary = IEG_GATEWAY_BINARY;
         std::string config_arg = config.string();
         std::vector<char*> argv{binary.data(), config_arg.data(), nullptr};
-        posix_spawn_file_actions_t actions{};
-        ::posix_spawn_file_actions_init(&actions);
-        ::posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, log.c_str(),
-                                           O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        ::posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO);
-        const int rc =
-            ::posix_spawn(&pid_, binary.c_str(), &actions, nullptr, argv.data(), environ);
-        ::posix_spawn_file_actions_destroy(&actions);
-        if (rc != 0) {
-            pid_ = -1;
-            throw std::runtime_error("could not spawn " + binary);
-        }
+        pid_ = spawn_child(argv.data(), environ, log.string());
     }
     ~GatewayProcess()
     {
@@ -311,6 +304,142 @@ std::string read_file(const std::filesystem::path& path)
     return content;
 }
 
+// ---- Store-and-forward helpers ----
+
+std::string persistence_section(const std::filesystem::path& store, bool enabled = true)
+{
+    return std::format("persistence:\n  enabled: {}\n  path: \"{}\"\n  sync: normal\n",
+                       enabled ? "true" : "false", store.string());
+}
+
+// Polls the gateway log until it contains `fragment`.
+bool wait_for_log(const std::filesystem::path& log, const std::string& fragment,
+                  std::chrono::milliseconds timeout)
+{
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (read_file(log).find(fragment) == std::string::npos) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+        std::this_thread::sleep_for(50ms);
+    }
+    return true;
+}
+
+// First number captured by `pattern` in `text`, or -1.
+long long first_number(const std::string& text, const std::string& pattern)
+{
+    std::smatch match;
+    const std::regex expression{pattern};
+    return std::regex_search(text, match, expression) ? std::stoll(match[1].str()) : -1;
+}
+
+// The current UTC time in the payloads' timestamp format, e.g. "2026-11-15T21:49:14.943Z".
+std::string utc_now()
+{
+    return std::format("{:%FT%T}Z", std::chrono::floor<std::chrono::milliseconds>(
+                                        std::chrono::system_clock::now()));
+}
+
+// Milliseconds since the Unix epoch of a payload timestamp; -1 if it cannot be parsed.
+long long epoch_ms(const std::string& timestamp)
+{
+    int year = 0;
+    unsigned month = 0;
+    unsigned day = 0;
+    int hour = 0;
+    int minute = 0;
+    int second = 0;
+    int millisecond = 0;
+    // NOLINTNEXTLINE(cert-err34-c,cppcoreguidelines-pro-type-vararg): fixed, validated format.
+    if (std::sscanf(timestamp.c_str(), "%d-%u-%uT%d:%d:%d.%dZ", &year, &month, &day, &hour, &minute,
+                    &second, &millisecond) != 7) {
+        return -1;
+    }
+    using namespace std::chrono;
+    const auto time =
+        sys_days{std::chrono::year{year} / std::chrono::month{month} / std::chrono::day{day}} +
+        hours{hour} + minutes{minute} + seconds{second} + milliseconds{millisecond};
+    return time_point_cast<milliseconds>(time).time_since_epoch().count();
+}
+
+// Per topic, the distinct payloads arrived in non-decreasing source_timestamp order (exact
+// duplicates are allowed: at-least-once).
+::testing::AssertionResult in_source_order(const std::vector<MqttTestSubscriber::Message>& messages)
+{
+    std::map<std::string, std::set<std::string>> seen;
+    std::map<std::string, std::string> last;
+    for (const auto& message : messages) {
+        if (!seen[message.topic].insert(message.payload).second) {
+            continue;
+        }
+        const auto json = nlohmann::json::parse(message.payload, nullptr, false);
+        if (json.is_discarded() || !json["source_timestamp"].is_string()) {
+            continue;
+        }
+        const auto source = json["source_timestamp"].get<std::string>();
+        if (source < last[message.topic]) {
+            return ::testing::AssertionFailure()
+                   << message.topic << ": " << source << " arrived after " << last[message.topic];
+        }
+        last[message.topic] = source;
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// Distinct (topic, payload) pairs: every acquired point once, whatever was published twice
+// (at-least-once). Each point has its own edge_timestamp, so two points never share a payload.
+std::size_t distinct_messages(const std::vector<MqttTestSubscriber::Message>& messages)
+{
+    std::set<std::pair<std::string, std::string>> distinct;
+    for (const auto& message : messages) {
+        distinct.emplace(message.topic, message.payload);
+    }
+    return distinct.size();
+}
+
+// Distinct points whose edge_timestamp (the gateway's acquisition time) lies in [from, to].
+std::size_t acquired_between(const std::vector<MqttTestSubscriber::Message>& messages,
+                             const std::string& from, const std::string& to)
+{
+    const long long first = epoch_ms(from);
+    const long long last = epoch_ms(to);
+    std::set<std::pair<std::string, std::string>> distinct;
+    for (const auto& message : messages) {
+        const auto json = nlohmann::json::parse(message.payload, nullptr, false);
+        if (json.is_discarded() || !json["edge_timestamp"].is_string()) {
+            continue;
+        }
+        const long long edge = epoch_ms(json["edge_timestamp"].get<std::string>());
+        if (first <= edge && edge <= last) {
+            distinct.emplace(message.topic, message.payload);
+        }
+    }
+    return distinct.size();
+}
+
+// Of messages[from...]: the first `backlog` were acquired before `stopped_at` (edge timestamp),
+// all later ones after it.
+::testing::AssertionResult backlog_first(const std::vector<MqttTestSubscriber::Message>& messages,
+                                         std::size_t from, const std::string& stopped_at,
+                                         std::size_t backlog)
+{
+    for (std::size_t i = from; i < messages.size(); ++i) {
+        const auto json = nlohmann::json::parse(messages[i].payload, nullptr, false);
+        const bool old =
+            !json.is_discarded() && json["edge_timestamp"].get<std::string>() < stopped_at;
+        if (old != (i - from < backlog)) {
+            return ::testing::AssertionFailure()
+                   << "message " << (i - from) << " after the restart is " << (old ? "old" : "new")
+                   << "; expected " << backlog << " old messages first";
+        }
+    }
+    if (messages.size() - from <= backlog) {
+        return ::testing::AssertionFailure() << "no new message after the backlog";
+    }
+    return ::testing::AssertionSuccess();
+}
+
 // Latest payload per expected topic, collected until all arrived or `timeout` passed.
 std::map<std::string, std::string> collect_latest(MqttTestSubscriber& subscriber,
                                                   std::chrono::milliseconds timeout)
@@ -353,6 +482,29 @@ std::map<std::string, std::string> collect_latest(MqttTestSubscriber& subscriber
     return ::testing::AssertionSuccess();
 }
 
+// Runs the gateway until all topics arrived, cuts the proxy, lets the gateway store telemetry
+// for 3 s and stops it with SIGTERM (exit code 0 expected).
+::testing::AssertionResult run_until_stored_then_stop(const std::filesystem::path& config,
+                                                      const std::filesystem::path& log,
+                                                      TcpProxy& proxy,
+                                                      MqttTestSubscriber& subscriber)
+{
+    GatewayProcess gateway{config, log};
+    if (collect_latest(subscriber, 30s).size() != expected_topics().size()) {
+        return ::testing::AssertionFailure() << "not all topics arrived\n" << read_file(log);
+    }
+    proxy.set_down(true);
+    if (!wait_for_log(log, "event=store_forward_enter", 15s)) {
+        return ::testing::AssertionFailure() << "no store_forward_enter\n" << read_file(log);
+    }
+    std::this_thread::sleep_for(3s);
+    gateway.signal(SIGTERM);
+    if (gateway.wait_exit(10s) != std::optional<int>{0}) {
+        return ::testing::AssertionFailure() << "no clean exit\n" << read_file(log);
+    }
+    return ::testing::AssertionSuccess();
+}
+
 class GatewayEndToEnd : public ::testing::Test
 {
 protected:
@@ -361,6 +513,10 @@ protected:
         const auto python = SimulatorProcess::python_from_environment();
         const auto mosquitto = MosquittoProcess::binary_from_environment();
         if (!python || !mosquitto) {
+            if (ieg::testing::integration_required()) {
+                FAIL() << "IEG_SIMULATOR_PYTHON or IEG_MOSQUITTO is not set but "
+                          "IEG_REQUIRE_INTEGRATION=1";
+            }
             GTEST_SKIP() << "IEG_SIMULATOR_PYTHON and IEG_MOSQUITTO are required";
         }
         simulator_ = std::make_unique<SimulatorProcess>(*python, SimulatorProcess::free_port());
@@ -407,6 +563,8 @@ protected:
         const auto endpoint = simulator_->endpoint();
         return static_cast<std::uint16_t>(std::stoi(endpoint.substr(endpoint.rfind(':') + 1)));
     }
+
+    [[nodiscard]] std::uint16_t broker_port() const { return broker_->port(); }
 
     [[nodiscard]] std::string broker_uri() const
     {
@@ -512,6 +670,117 @@ TEST_F(GatewayEndToEnd, ModbusOnlyConfigurationPublishesAndShutsDownCleanly)
     gateway.signal(SIGTERM);
     EXPECT_EQ(gateway.wait_exit(10s), std::optional<int>{0}) << read_file(log);
     EXPECT_TRUE(log_contains(read_file(log), {"event=started sources=1"}));
+}
+
+// ---- Store-and-forward (MVP 3) -------------------------------------------------------------
+
+// A TCP proxy between gateway and broker simulates the outage, so the subscriber (directly on
+// the broker) misses nothing.
+TEST_F(GatewayEndToEnd, StoreAndForwardBridgesABrokerOutageWithoutLossOrReordering)
+{
+    TcpProxy proxy{broker_port()};
+    MqttTestSubscriber subscriber{broker_uri(), "ieg-e2e-subscriber"};
+    subscriber.subscribe("industrial/#");
+    const auto log = directory() / "gateway.log";
+    GatewayProcess gateway{write_file(gateway_config(opcua_port(), proxy.port(), 1) +
+                                      persistence_section(directory() / "store.db")),
+                           log};
+    ASSERT_EQ(collect_latest(subscriber, 30s).size(), expected_topics().size()) << read_file(log);
+
+    const auto outage_start = utc_now();
+    proxy.set_down(true);
+    ASSERT_TRUE(wait_for_log(log, "event=store_forward_enter", 15s)) << read_file(log);
+    std::this_thread::sleep_for(3s); // acquisition continues into the store
+    const auto outage_end = utc_now();
+    proxy.set_down(false);
+    ASSERT_TRUE(wait_for_log(log, "event=store_forward_exit", 30s)) << read_file(log);
+    std::this_thread::sleep_for(1s); // Direct mode again
+
+    gateway.signal(SIGTERM);
+    ASSERT_EQ(gateway.wait_exit(10s), std::optional<int>{0}) << read_file(log);
+    const auto output = read_file(log);
+    EXPECT_GT(first_number(output, R"(event=store_forward_exit replayed=(\d+))"), 0) << output;
+    const auto messages = subscriber.messages();
+    EXPECT_TRUE(in_source_order(messages));
+    // No loss: every valued point the gateway acquired reached the subscriber (at least once) or,
+    // at shutdown, the store. Counted from the gateway's own totals rather than inferred from
+    // timestamp gaps, which mostly measure the simulator and OPC UA sampling (the client samples
+    // every 200 ms a value that changes every 100 ms, and the acquisition stalls for up to about
+    // a second now and then, independently of MQTT).
+    const auto received = first_number(output, R"(event=stopped delivered=\d+ received=(\d+))");
+    const auto no_value = first_number(output, R"(event=stopped .* no_value=(\d+))");
+    const auto left_stored = first_number(output, R"(event=stopped .* backlog_messages=(\d+))");
+    ASSERT_GT(received, 0) << output;
+    EXPECT_EQ(static_cast<long long>(distinct_messages(messages)) + left_stored,
+              received - no_value)
+        << output;
+    // Acquisition went on during the outage (stored, then replayed) and after it (live again).
+    EXPECT_GT(acquired_between(messages, outage_start, outage_end), 0U) << output;
+    EXPECT_GT(acquired_between(messages, outage_end, utc_now()), 0U) << output;
+}
+
+TEST_F(GatewayEndToEnd, StoredBacklogSurvivesAGatewayRestartAndIsPublishedBeforeNewData)
+{
+    TcpProxy proxy{broker_port()};
+    MqttTestSubscriber subscriber{broker_uri(), "ieg-e2e-subscriber"};
+    subscriber.subscribe("industrial/#");
+    const auto config = write_file(gateway_config(opcua_port(), proxy.port(), 1) +
+                                   persistence_section(directory() / "store.db"));
+    const auto first_log = directory() / "first.log";
+    ASSERT_TRUE(run_until_stored_then_stop(config, first_log, proxy, subscriber));
+    const auto stopped_at = utc_now(); // every point of the first run was acquired before
+    const auto first_output = read_file(first_log);
+    const auto backlog = first_number(first_output, R"(event=stopped .* backlog_messages=(\d+))");
+    ASSERT_GT(backlog, 0) << first_output;
+    EXPECT_EQ(first_number(first_output, R"(event=stopped .* shutdown_dropped=(\d+))"), 0);
+
+    proxy.set_down(false);
+    const auto before = subscriber.messages().size();
+    const auto second_log = directory() / "second.log";
+    GatewayProcess second{config, second_log};
+    ASSERT_TRUE(wait_for_log(second_log, "event=store_forward_exit", 30s)) << read_file(second_log);
+    ASSERT_TRUE(subscriber.wait_for_messages(before + static_cast<std::size_t>(backlog) + 1, 15s));
+    second.signal(SIGTERM);
+    ASSERT_EQ(second.wait_exit(10s), std::optional<int>{0}) << read_file(second_log);
+
+    EXPECT_TRUE(backlog_first(subscriber.messages(), before, stopped_at,
+                              static_cast<std::size_t>(backlog)));
+    const auto second_output = read_file(second_log);
+    EXPECT_EQ(first_number(second_output, R"(event=store_opened .* backlog_messages=(\d+))"),
+              backlog);
+    EXPECT_TRUE(
+        log_contains(second_output, {"event=store_forward_enter reason=backlog_at_startup"}));
+}
+
+TEST_F(GatewayEndToEnd, UnusableStorePathFailsAtStartupWithExitCode2)
+{
+    const auto missing = directory() / "missing" / "store.db";
+    const auto log = directory() / "gateway.log";
+    GatewayProcess gateway{
+        write_file(gateway_config(opcua_port(), broker_port(), 1) + persistence_section(missing)),
+        log};
+    EXPECT_EQ(gateway.wait_exit(10s), std::optional<int>{2}) << read_file(log);
+    EXPECT_TRUE(log_contains(read_file(log),
+                             {"event=startup_validation_failed", "cannot open the message store"}));
+    EXPECT_NE(read_file(log).find(missing.string()), std::string::npos);
+}
+
+TEST_F(GatewayEndToEnd, DisabledPersistenceCreatesNoStoreFile)
+{
+    MqttTestSubscriber subscriber{broker_uri(), "ieg-e2e-subscriber"};
+    subscriber.subscribe("industrial/#");
+    const auto store = directory() / "store.db";
+    const auto log = directory() / "gateway.log";
+    GatewayProcess gateway{write_file(gateway_config(opcua_port(), broker_port(), 1) +
+                                      persistence_section(store, false)),
+                           log};
+    ASSERT_EQ(collect_latest(subscriber, 30s).size(), expected_topics().size()) << read_file(log);
+    gateway.signal(SIGTERM);
+    ASSERT_EQ(gateway.wait_exit(10s), std::optional<int>{0}) << read_file(log);
+    EXPECT_FALSE(std::filesystem::exists(store));
+    const auto output = read_file(log);
+    EXPECT_EQ(output.find("persistence="), std::string::npos) << output;
+    EXPECT_EQ(output.find("event=store_"), std::string::npos) << output;
 }
 
 } // namespace

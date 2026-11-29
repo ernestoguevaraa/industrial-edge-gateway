@@ -22,6 +22,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -272,74 +273,40 @@ public:
 
     PublishResult publish(const domain::TelemetryPoint& point)
     {
-        {
-            const std::lock_guard lock(mutex_);
-            if (!accepting_) {
-                return PublishResult::of(PublishStatus::Stopped, "publisher is not running");
+        return while_active([&] {
+            auto encoded = encode(point);
+            if (!encoded.ok()) {
+                return PublishResult::of(PublishStatus::InvalidPoint, std::move(encoded.error));
             }
-            ++active_publishes_;
-        }
-        const ActivePublish active{*this};
+            return send(encoded.message.destination, encoded.message.payload);
+        });
+    }
 
+    [[nodiscard]] output::EncodeResult encode(const domain::TelemetryPoint& point) const
+    {
+        // Depends only on the validated options: no I/O, no connection state.
         auto topic = detail::make_topic(options_.topic_prefix, point.asset, point.tag);
         if (!topic.ok()) {
-            return PublishResult::of(PublishStatus::InvalidPoint, topic.error);
+            return output::EncodeResult{.message = {}, .error = std::move(topic.error)};
         }
         auto payload = detail::encode_payload(point);
         if (!payload.ok()) {
-            return PublishResult::of(PublishStatus::InvalidPoint, payload.error);
+            return output::EncodeResult{.message = {}, .error = std::move(payload.error)};
         }
-        if (payload.json.size() > static_cast<std::size_t>(INT_MAX)) {
-            return PublishResult::of(PublishStatus::InvalidPoint, "payload too large");
-        }
+        return output::EncodeResult{
+            .message = {.destination = std::move(topic.name), .payload = std::move(payload.json)},
+            .error = {}};
+    }
 
-        if (stop_requested_.load()) {
-            return PublishResult::of(PublishStatus::Stopped, "publisher is stopping");
-        }
-        if (!connected_.load()) {
-            return PublishResult::of(PublishStatus::NotConnected, "not connected to broker");
-        }
-        const std::uint64_t epoch = epoch_.load();
-
-        auto& registry = Registry::instance();
-        // stop_requested_ is set before the shutdown disconnects or destroys the client, so a
-        // discard caused by the shutdown is always classified as Stopped.
-        const Registry::Id id = registry.add(&stop_requested_);
-        MQTTAsync_message message = MQTTAsync_message_initializer;
-        message.payload = payload.json.data();
-        message.payloadlen = static_cast<int>(payload.json.size());
-        message.qos = 1;      // fixed for MVP 1
-        message.retained = 0; // fixed for MVP 1
-        MQTTAsync_responseOptions response = MQTTAsync_responseOptions_initializer;
-        response.onSuccess5 = &on_publish_success;
-        response.onFailure5 = &on_publish_failure;
-        response.context = to_context(id);
-
-        // Paho copies topic and payload; nothing it keeps points into this frame.
-        const int rc = MQTTAsync_sendMessage(handle_, topic.name.c_str(), &message, &response);
-        if (rc != MQTTASYNC_SUCCESS) {
-            registry.remove(id);
-            return detail::submit_failure_result(rc, error_text(rc));
-        }
-
-        const auto deadline = Clock::now() + options_.publish_timeout;
-        auto result = registry.wait_and_remove(id, deadline, [this, epoch] {
-            return stop_requested_.load() || epoch_.load() != epoch;
+    PublishResult publish_encoded(std::string_view destination, std::string_view payload)
+    {
+        return while_active([&] {
+            // The destination may come from a stored backlog rather than make_topic().
+            if (auto error = detail::topic_name_error(destination); !error.empty()) {
+                return PublishResult::of(PublishStatus::InvalidPoint, std::move(error));
+            }
+            return send(std::string{destination}, payload);
         });
-        if (result) {
-            return std::move(*result);
-        }
-        if (stop_requested_.load()) {
-            return PublishResult::of(PublishStatus::Stopped, "publisher stopped before PUBACK");
-        }
-        if (epoch_.load() != epoch) {
-            return PublishResult::of(PublishStatus::Timeout,
-                                     "connection lost before PUBACK; delivery outcome unknown");
-        }
-        return PublishResult::of(PublishStatus::Timeout,
-                                 "no PUBACK within " +
-                                     std::to_string(options_.publish_timeout.count()) +
-                                     " ms; delivery outcome unknown");
     }
 
     void stop() noexcept
@@ -402,6 +369,81 @@ private:
     private:
         Impl& owner_;
     };
+
+    // Runs `publish_step` counted as an active publish, so stop() never destroys the handle
+    // underneath it; Stopped if the publisher is not running.
+    template <typename PublishStep>
+    PublishResult while_active(PublishStep&& publish_step)
+    {
+        {
+            const std::lock_guard lock(mutex_);
+            if (!accepting_) {
+                return PublishResult::of(PublishStatus::Stopped, "publisher is not running");
+            }
+            ++active_publishes_;
+        }
+        const ActivePublish active{*this};
+        return std::forward<PublishStep>(publish_step)();
+    }
+
+    // Submits one QoS 1 message and waits for its outcome. Requires an active publish
+    // (while_active) and a valid topic.
+    PublishResult send(const std::string& topic, std::string_view payload)
+    {
+        if (payload.size() > static_cast<std::size_t>(INT_MAX)) {
+            return PublishResult::of(PublishStatus::InvalidPoint, "payload too large");
+        }
+        if (stop_requested_.load()) {
+            return PublishResult::of(PublishStatus::Stopped, "publisher is stopping");
+        }
+        if (!connected_.load()) {
+            return PublishResult::of(PublishStatus::NotConnected, "not connected to broker");
+        }
+        const std::uint64_t epoch = epoch_.load();
+
+        auto& registry = Registry::instance();
+        // stop_requested_ is set before the shutdown disconnects or destroys the client, so a
+        // discard caused by the shutdown is always classified as Stopped.
+        const Registry::Id id = registry.add(&stop_requested_);
+        MQTTAsync_message message = MQTTAsync_message_initializer;
+        // Paho's message struct is not const-correct; MQTTAsync_sendMessage only reads and copies
+        // the payload.
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+        message.payload = const_cast<char*>(payload.data());
+        message.payloadlen = static_cast<int>(payload.size());
+        message.qos = 1;      // fixed for MVP 1
+        message.retained = 0; // fixed for MVP 1
+        MQTTAsync_responseOptions response = MQTTAsync_responseOptions_initializer;
+        response.onSuccess5 = &on_publish_success;
+        response.onFailure5 = &on_publish_failure;
+        response.context = to_context(id);
+
+        // Paho copies topic and payload; nothing it keeps points into this frame.
+        const int rc = MQTTAsync_sendMessage(handle_, topic.c_str(), &message, &response);
+        if (rc != MQTTASYNC_SUCCESS) {
+            registry.remove(id);
+            return detail::submit_failure_result(rc, error_text(rc));
+        }
+
+        const auto deadline = Clock::now() + options_.publish_timeout;
+        auto result = registry.wait_and_remove(id, deadline, [this, epoch] {
+            return stop_requested_.load() || epoch_.load() != epoch;
+        });
+        if (result) {
+            return std::move(*result);
+        }
+        if (stop_requested_.load()) {
+            return PublishResult::of(PublishStatus::Stopped, "publisher stopped before PUBACK");
+        }
+        if (epoch_.load() != epoch) {
+            return PublishResult::of(PublishStatus::Timeout,
+                                     "connection lost before PUBACK; delivery outcome unknown");
+        }
+        return PublishResult::of(PublishStatus::Timeout,
+                                 "no PUBACK within " +
+                                     std::to_string(options_.publish_timeout.count()) +
+                                     " ms; delivery outcome unknown");
+    }
 
     void validate_options()
     {
@@ -733,6 +775,16 @@ void MqttPublisher::start(output::PublisherStatusCallback on_status)
 PublishResult MqttPublisher::publish(const domain::TelemetryPoint& point)
 {
     return impl_->publish(point);
+}
+
+output::EncodeResult MqttPublisher::encode(const domain::TelemetryPoint& point) const
+{
+    return impl_->encode(point);
+}
+
+PublishResult MqttPublisher::publish_encoded(std::string_view destination, std::string_view payload)
+{
+    return impl_->publish_encoded(destination, payload);
 }
 
 void MqttPublisher::stop() noexcept

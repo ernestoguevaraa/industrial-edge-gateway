@@ -24,6 +24,7 @@ namespace ieg::mqtt {
 namespace {
 
 using namespace std::chrono_literals;
+using namespace std::string_literals;
 using ieg::testing::MosquittoProcess;
 using ieg::testing::MqttTestSubscriber;
 using ieg::testing::SimulatorProcess;
@@ -125,6 +126,9 @@ protected:
     {
         const auto binary = MosquittoProcess::binary_from_environment();
         if (!binary) {
+            if (ieg::testing::integration_required()) {
+                FAIL() << "IEG_MOSQUITTO is not set but IEG_REQUIRE_INTEGRATION=1";
+            }
             GTEST_SKIP() << "IEG_MOSQUITTO is not set; skipping Mosquitto integration";
         }
         broker_ = std::make_unique<MosquittoProcess>(*binary, SimulatorProcess::free_port(),
@@ -209,6 +213,53 @@ TEST_F(MosquittoIntegration, AclDenialIsRejectedPermanentlyWithReasonCode)
     ASSERT_TRUE(recorder.wait_for_count(PublisherState::Connected, 1, 10s));
 
     const auto result = publisher.publish(sample_point(1.0));
+    EXPECT_EQ(result.status, PublishStatus::Rejected);
+    EXPECT_EQ(result.retry, RetryDisposition::Permanent);
+    EXPECT_NE(result.detail.find("0x87"), std::string::npos) << result.detail;
+    publisher.stop();
+}
+
+TEST_F(MosquittoIntegration, PublishEncodedSendsExactlyTheBytesOfPublish)
+{
+    MqttTestSubscriber subscriber{uri(), "ieg-integration-subscriber"};
+    subscriber.subscribe("industrial/#");
+    StatusRecorder recorder;
+    MqttPublisher publisher{options()};
+    ASSERT_TRUE(start_connected(publisher, recorder));
+
+    const auto point = sample_point(42.5);
+    const auto direct = publisher.publish(point);
+    ASSERT_TRUE(direct.delivered()) << direct.detail;
+    const auto encoded = publisher.encode(point);
+    ASSERT_TRUE(encoded.ok()) << encoded.error;
+    const auto replayed =
+        publisher.publish_encoded(encoded.message.destination, encoded.message.payload);
+    EXPECT_EQ(replayed.status, PublishStatus::Delivered) << replayed.detail;
+    EXPECT_EQ(replayed.retry, RetryDisposition::NotApplicable);
+    // The payload is opaque bytes, exactly as a stored backlog holds them.
+    const std::string binary = "\x00\x01\xff{}"s;
+    const auto raw = publisher.publish_encoded("industrial/raw", binary);
+    EXPECT_TRUE(raw.delivered()) << raw.detail;
+
+    ASSERT_TRUE(subscriber.wait_for_messages(3, 5s));
+    const auto messages = subscriber.messages();
+    EXPECT_EQ(messages[0].topic, encoded.message.destination);
+    EXPECT_EQ(messages[0].payload, domain::to_json(point).dump());
+    EXPECT_EQ(messages[1].topic, messages[0].topic);
+    EXPECT_EQ(messages[1].payload, messages[0].payload);
+    EXPECT_EQ(messages[1].qos, 1);
+    EXPECT_FALSE(messages[1].retained);
+    EXPECT_EQ(messages[2].topic, "industrial/raw");
+    EXPECT_EQ(messages[2].payload, binary);
+    publisher.stop();
+}
+
+TEST_F(MosquittoIntegration, PublishEncodedAclDenialIsRejectedPermanently)
+{
+    StatusRecorder recorder;
+    MqttPublisher publisher{options()};
+    ASSERT_TRUE(start_connected(publisher, recorder));
+    const auto result = publisher.publish_encoded("forbidden/site01/tag", "{}");
     EXPECT_EQ(result.status, PublishStatus::Rejected);
     EXPECT_EQ(result.retry, RetryDisposition::Permanent);
     EXPECT_NE(result.detail.find("0x87"), std::string::npos) << result.detail;

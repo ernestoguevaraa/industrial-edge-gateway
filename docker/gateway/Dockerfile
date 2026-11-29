@@ -7,9 +7,10 @@
 FROM ubuntu:24.04 AS build
 ARG DEBIAN_FRONTEND=noninteractive
 # libmodbus-dev: libmodbus 3.1.10 for the Modbus TCP sources (exact version checked by CMake).
+# libsqlite3-dev: SQLite for the persistent message store (store-and-forward, MVP 3).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates cmake g++ libmbedtls-dev libmodbus-dev ninja-build \
+        ca-certificates cmake g++ libmbedtls-dev libmodbus-dev libsqlite3-dev ninja-build \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY CMakeLists.txt ./
@@ -23,13 +24,18 @@ RUN --mount=type=cache,target=/build \
 
 FROM ubuntu:24.04
 ARG DEBIAN_FRONTEND=noninteractive
-# Runtime libraries of the official open62541 amalgamation's mbedTLS dependency and of libmodbus
-# (dynamically linked, LGPL-2.1-or-later).
+# Runtime libraries of the official open62541 amalgamation's mbedTLS dependency, of libmodbus
+# (dynamically linked, LGPL-2.1-or-later) and of SQLite (message store; linked even when
+# persistence is disabled).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        libmbedcrypto7t64 libmbedtls14t64 libmbedx509-1t64 libmodbus5 \
+        libmbedcrypto7t64 libmbedtls14t64 libmbedx509-1t64 libmodbus5 libsqlite3-0 \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --uid 10002 --no-create-home --shell /usr/sbin/nologin gateway
+    && useradd --system --user-group --uid 10002 --no-create-home --shell /usr/sbin/nologin gateway \
+    && install -d -m 0750 -o gateway -g gateway /var/lib/ieg
+# /var/lib/ieg: the store-and-forward message store (persistence.path, e.g.
+# /var/lib/ieg/store.db). Mount a volume there so the backlog survives container recreation; a
+# new named volume takes over this directory's owner (see compose.persistence.yaml).
 COPY --from=build /out/ieg-gateway /usr/local/bin/ieg-gateway
 # Default configuration = the Compose/demo configuration (service names plant-simulator and
 # mosquitto). Standalone deployments must supply a configuration with their real OPC UA and

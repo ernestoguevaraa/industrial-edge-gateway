@@ -71,20 +71,28 @@ target_link_libraries(gateway_mqtt PUBLIC gateway_output_api PRIVATE eclipse-pah
                                                                      spdlog::spdlog)
 gateway_set_warnings(gateway_mqtt)
 
+# Persistent store-and-forward message store (SQLite). The public header is SDK-neutral and SQLite
+# is linked PRIVATE so it cannot leak into dependants.
+add_library(gateway_persistence STATIC src/persistence/sqlite_message_store.cpp)
+target_include_directories(gateway_persistence PUBLIC include)
+target_link_libraries(gateway_persistence PRIVATE SQLite::SQLite3)
+gateway_set_warnings(gateway_persistence)
+
 # Gateway core primitives (header-only).
 add_library(gateway_core INTERFACE)
 target_include_directories(gateway_core INTERFACE include)
 target_link_libraries(gateway_core INTERFACE gateway_domain)
 
-# Gateway runtime: wires configuration, the acquisition sources, the queue and the MQTT publisher.
-# Its public interface is SDK- and protocol-neutral; the OPC UA and Modbus TCP sources are private
-# wiring of make_gateway_runtime().
-add_library(gateway_runtime STATIC src/runtime/gateway_runtime.cpp src/runtime/runtime_factory.cpp
-                                   src/runtime/telemetry_mapping.cpp)
+# Gateway runtime: wires configuration, the acquisition sources, the queue, the optional message
+# store (store-and-forward) and the MQTT publisher. Its public interface is SDK- and
+# protocol-neutral; the OPC UA and Modbus TCP sources are private wiring of make_gateway_runtime().
+add_library(
+  gateway_runtime STATIC src/runtime/gateway_runtime.cpp src/runtime/runtime_factory.cpp
+                         src/runtime/store_forward_consumer.cpp src/runtime/telemetry_mapping.cpp)
 target_include_directories(gateway_runtime PRIVATE src)
 target_link_libraries(
   gateway_runtime
-  PUBLIC gateway_config gateway_core gateway_acquisition_api gateway_output_api
+  PUBLIC gateway_config gateway_core gateway_acquisition_api gateway_output_api gateway_persistence
   PRIVATE gateway_acquisition_opcua gateway_modbus_source gateway_mqtt gateway_opcua_open62541 spdlog::spdlog)
 gateway_set_warnings(gateway_runtime)
 
@@ -92,6 +100,15 @@ add_executable(gateway src/main.cpp)
 target_include_directories(gateway PRIVATE include)
 target_link_libraries(gateway PRIVATE gateway_config gateway_runtime spdlog::spdlog)
 gateway_set_warnings(gateway)
+
+if(GATEWAY_BUILD_BENCHMARKS)
+  # Uses the real SQLite store and MQTT publisher; Paho and SQLite directly for its MQTT receiver
+  # and for inspecting closed store files.
+  add_executable(ieg-store-bench bench/store_bench.cpp)
+  target_link_libraries(ieg-store-bench PRIVATE gateway_persistence gateway_mqtt gateway_domain
+                                                SQLite::SQLite3 eclipse-paho-mqtt-c::paho-mqtt3a-static Threads::Threads)
+  gateway_set_warnings(ieg-store-bench)
+endif()
 
 if(GATEWAY_BUILD_TESTS)
   add_subdirectory(tests)

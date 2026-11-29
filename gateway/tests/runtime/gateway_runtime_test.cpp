@@ -375,6 +375,9 @@ TEST(GatewayRuntime, PublishesMappedPointsOnTheConsumerThreadOnly)
     EXPECT_EQ(points.back().tag, "state");
     EXPECT_TRUE(edge_timestamps_within(points, before, after));
     EXPECT_TRUE(on_single_consumer_thread(harness.recorder().threads(), harness.adapter_thread()));
+    // The recorder sees a point inside publish(); the runtime counts it only after publish()
+    // returns. stop() joins the consumer thread, so the counters are final afterwards.
+    harness.runtime().stop();
     EXPECT_EQ(harness.runtime().stats().delivered, 2U);
 }
 
@@ -524,6 +527,7 @@ TEST(GatewayRuntime, FailedPublishesAreCountedAndNotRetried)
     std::this_thread::sleep_for(100ms);
     EXPECT_EQ(harness.recorder().count(), 6U); // exactly one attempt per point
 
+    harness.runtime().stop(); // joins the consumer: the last outcome is counted
     const auto stats = harness.runtime().stats();
     const std::vector<std::uint64_t> counts{stats.not_connected, stats.unavailable,
                                             stats.timeout,       stats.rejected,

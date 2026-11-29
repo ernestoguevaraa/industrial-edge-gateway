@@ -83,6 +83,28 @@ TEST(MqttTopicPrefix, RejectsEmptyLevelsWildcardsNulAndInvalidUtf8)
     }
 }
 
+TEST(MqttTopicName, AcceptsWhatMakeTopicBuildsAndOtherValidNames)
+{
+    const auto built = make_topic("plant/industrial", "site01.line01.press01", "pressure");
+    ASSERT_TRUE(built.ok()) << built.error;
+    EXPECT_EQ(topic_name_error(built.name), "");
+    // Valid MQTT topic names that make_topic() never produces.
+    for (const std::string& good : {"a"s, "a//b"s, "/a"s, "a/"s, "site01/lÃ­nea/t"s}) {
+        SCOPED_TRACE(good);
+        EXPECT_EQ(topic_name_error(good), "");
+    }
+    EXPECT_EQ(topic_name_error(std::string(kMaxTopicBytes, 't')), "");
+}
+
+TEST(MqttTopicName, RejectsEmptyTooLongWildcardsNulAndInvalidUtf8)
+{
+    for (const std::string& bad : {""s, "a/+/b"s, "a/#"s, "+"s, "a\0b"s, "a/\xC3\x28"s, "\xFF"s,
+                                   std::string(kMaxTopicBytes + 1, 't')}) {
+        SCOPED_TRACE(bad.substr(0, 16));
+        EXPECT_NE(topic_name_error(bad), "");
+    }
+}
+
 TEST(MqttUtf8, ValidatesWellFormedUtf8WithoutNul)
 {
     EXPECT_TRUE(is_valid_mqtt_utf8(""));
