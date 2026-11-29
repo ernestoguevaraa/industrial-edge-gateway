@@ -615,9 +615,9 @@ TLS, certificates and mTLS are planned for a later milestone.
 ```text
 MVP 1  OPC UA -> MQTT                      (v0.1.0, released)
 MVP 2  Modbus + common acquisition model   (v0.2.0, released)
-MVP 3  SQLite store-and-forward            (implemented; v0.3.0 release candidate, not yet
-                                            released: message store, YAML configuration,
-                                            runtime integration, demo, store benchmarks)
+MVP 3  SQLite store-and-forward            (v0.3.0, experimental pre-release: message store,
+                                            YAML configuration, runtime integration, demo,
+                                            store benchmarks)
 MVP 4  metrics / observability
 v1.0   ISA-95 asset modeling + failure scenarios
 v1.1   TLS/mTLS

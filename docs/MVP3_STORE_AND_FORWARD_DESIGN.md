@@ -1,7 +1,7 @@
 # MVP 3 — SQLite store-and-forward design
 
-Status: Implemented (steps 1–7) and audited (3.2–3.6); part of the v0.3.0 release candidate,
-not yet released. The sections below are the accepted design; where the implementation refines
+Status: Implemented (steps 1–7) and audited (3.2–3.6); released in v0.3.0 (experimental
+pre-release). The sections below are the accepted design; where the implementation refines
 it, see "Implementation notes (step 4)" and the "Done" notes in §12. Effective guarantees: §7.4;
 residual risks: §7.5; measurements: [MVP3_PERFORMANCE.md](MVP3_PERFORMANCE.md).
 User documentation: `docs/ARCHITECTURE.md` §2.8 and `docs/RUNBOOK.md` section 18.\

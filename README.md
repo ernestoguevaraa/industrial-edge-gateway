@@ -4,11 +4,11 @@
 
 A **C++20 Industrial IoT edge gateway** that connects OPC UA servers and Modbus TCP devices to MQTT 5 using a normalized telemetry model.
 
-**Status:** v0.2.0 (MVP 2, released) on top of v0.1.0 (MVP 1): OPC UA and Modbus TCP
-acquisition into one MQTT pipeline. **v0.3.0 (MVP 3) is a release candidate, not yet
-released:** optional SQLite store-and-forward. An experimental reference implementation, not a
-production-ready product: no authentication or TLS. See
-[RELEASE_NOTES_v0.3.0.md](RELEASE_NOTES_v0.3.0.md) (release candidate),
+**Status: v0.3.0 (MVP 3), an experimental pre-release:** optional SQLite store-and-forward on
+top of v0.2.0 (MVP 2: OPC UA and Modbus TCP acquisition into one MQTT pipeline) and v0.1.0
+(MVP 1). Published as a GitHub pre-release, not a stable release: an experimental reference
+implementation, not a production-ready product (no authentication or TLS). See
+[RELEASE_NOTES_v0.3.0.md](RELEASE_NOTES_v0.3.0.md),
 [RELEASE_NOTES_v0.2.0.md](RELEASE_NOTES_v0.2.0.md) and [CHANGELOG.md](CHANGELOG.md).
 
 MVP 1 demonstrates a realistic OT-to-IT data path:
@@ -82,7 +82,7 @@ MVP 2 adds Modbus TCP as a second acquisition protocol without changing the MQTT
 Still not included in MVP 2: Modbus RTU and writes, store-and-forward, TLS/mTLS, Sparkplug B,
 metrics.
 
-## MVP 3 (v0.3.0 release candidate, not yet released)
+## MVP 3 (v0.3.0, experimental pre-release)
 
 MVP 3 adds optional store-and-forward (`persistence:` in the YAML configuration, disabled by
 default):
@@ -239,8 +239,8 @@ GitHub Actions builds with GCC and Clang (Debug and Release, warnings as errors)
 ## Roadmap
 
 Implemented: OPC UA → MQTT (v0.1.0, MVP 1), Modbus TCP acquisition (v0.2.0, MVP 2; see
-[docs/MVP2_MODBUS_DESIGN.md](docs/MVP2_MODBUS_DESIGN.md)) and SQLite store-and-forward (MVP 3,
-v0.3.0 release candidate, not yet released; see
+[docs/MVP2_MODBUS_DESIGN.md](docs/MVP2_MODBUS_DESIGN.md)) and SQLite store-and-forward (v0.3.0,
+MVP 3, experimental pre-release; see
 [docs/MVP3_STORE_AND_FORWARD_DESIGN.md](docs/MVP3_STORE_AND_FORWARD_DESIGN.md)), see
 [CHANGELOG.md](CHANGELOG.md). Planned, not implemented: metrics and observability (MVP 4),
 ISA-95 asset modeling, TLS/mTLS and Sparkplug B. See

@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.3.0 — MVP 3: SQLite store-and-forward (release candidate, not yet tagged)
+## v0.3.0 — MVP 3: SQLite store-and-forward (experimental pre-release)
 
 Release notes and upgrade guide: [RELEASE_NOTES_v0.3.0.md](RELEASE_NOTES_v0.3.0.md). Design,
 decisions and tests: [docs/MVP3_STORE_AND_FORWARD_DESIGN.md](docs/MVP3_STORE_AND_FORWARD_DESIGN.md);

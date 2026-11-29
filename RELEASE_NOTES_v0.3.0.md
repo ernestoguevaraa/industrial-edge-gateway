@@ -1,8 +1,8 @@
 # Industrial Edge Gateway v0.3.0 — MVP 3: SQLite store-and-forward
 
-> **Status: release candidate.** These notes describe the content of the pull request of
-> `feature/mvp3-persistent` against `main`. The `v0.3.0` tag has not been created and the
-> release has not been published.
+> **Status: experimental pre-release.** Published as a GitHub *pre-release* (tag `v0.3.0`),
+> not as a stable release: it is meant for evaluation and is **not production-ready**. It
+> contains MVP 3 as merged into `main` with pull request #3.
 
 v0.3.0 adds optional **store-and-forward**: while the MQTT broker is unreachable, or a publish
 fails in a way that a retry can fix, telemetry is written to a local SQLite file and published
@@ -176,8 +176,8 @@ Details: [docs/MVP3_STORE_AND_FORWARD_DESIGN.md](docs/MVP3_STORE_AND_FORWARD_DES
 
 ## Validation
 
-On the release-candidate branch (audit 3.6), locally on Ubuntu 24.04 (WSL 2) and in GitHub
-Actions (13 jobs):
+Before the merge (audit 3.6), locally on Ubuntu 24.04 (WSL 2) and in GitHub Actions on the
+final commit of pull request #3 (13 jobs):
 
 | Check | Result |
 |---|---|
