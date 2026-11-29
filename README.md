@@ -4,9 +4,11 @@
 
 A **C++20 Industrial IoT edge gateway** that connects OPC UA servers and Modbus TCP devices to MQTT 5 using a normalized telemetry model.
 
-**Status: v0.2.0 release candidate (MVP 2)** on top of v0.1.0 (MVP 1): OPC UA and Modbus TCP
-acquisition into one MQTT pipeline. **MVP 3 (unreleased):** optional SQLite store-and-forward.
-A reference implementation, not a production-ready product: no authentication or TLS. See
+**Status:** v0.2.0 (MVP 2, released) on top of v0.1.0 (MVP 1): OPC UA and Modbus TCP
+acquisition into one MQTT pipeline. **v0.3.0 (MVP 3) is a release candidate, not yet
+released:** optional SQLite store-and-forward. An experimental reference implementation, not a
+production-ready product: no authentication or TLS. See
+[RELEASE_NOTES_v0.3.0.md](RELEASE_NOTES_v0.3.0.md) (release candidate),
 [RELEASE_NOTES_v0.2.0.md](RELEASE_NOTES_v0.2.0.md) and [CHANGELOG.md](CHANGELOG.md).
 
 MVP 1 demonstrates a realistic OT-to-IT data path:
@@ -80,7 +82,7 @@ MVP 2 adds Modbus TCP as a second acquisition protocol without changing the MQTT
 Still not included in MVP 2: Modbus RTU and writes, store-and-forward, TLS/mTLS, Sparkplug B,
 metrics.
 
-## MVP 3 (unreleased)
+## MVP 3 (v0.3.0 release candidate, not yet released)
 
 MVP 3 adds optional store-and-forward (`persistence:` in the YAML configuration, disabled by
 default):
@@ -97,9 +99,14 @@ default):
 - New counters and log events (`stored`, `replayed`, `backlog_messages`,
   `event=store_forward_enter` / `exit`, ...) and a Compose demo (`compose.persistence.yaml`)
 
-Without `persistence`, behavior, stats and logs are identical to MVP 2. Design:
-[docs/MVP3_STORE_AND_FORWARD_DESIGN.md](docs/MVP3_STORE_AND_FORWARD_DESIGN.md); operation:
-[docs/RUNBOOK.md](docs/RUNBOOK.md#18-mvp-3-store-and-forward-sqlite-persistence).
+Without `persistence`, behavior, stats and logs are identical to MVP 2. Consumers must tolerate
+duplicates (at-least-once); the replay publishes one message at a time, so a large backlog takes
+time to drain and live data waits behind it. Release notes:
+[RELEASE_NOTES_v0.3.0.md](RELEASE_NOTES_v0.3.0.md); design:
+[docs/MVP3_STORE_AND_FORWARD_DESIGN.md](docs/MVP3_STORE_AND_FORWARD_DESIGN.md); operation and
+sizing: [docs/RUNBOOK.md](docs/RUNBOOK.md#18-mvp-3-store-and-forward-sqlite-persistence);
+measurements on a development laptop (not guarantees):
+[docs/MVP3_PERFORMANCE.md](docs/MVP3_PERFORMANCE.md).
 
 ## Example telemetry
 
@@ -225,14 +232,17 @@ GitHub Actions builds with GCC and Clang (Debug and Release, warnings as errors)
   broker outage stored in the SQLite volume, a gateway recreation during the outage, and a
   replay of every stored message with identical topic and payload, in FIFO order;
 - the Modbus simulator's own tests;
-- clang-tidy, clang-format and the simulator's own tests.
+- the complete test suite under AddressSanitizer + UndefinedBehaviorSanitizer + LeakSanitizer
+  and under ThreadSanitizer (`scripts/ci/sanitizer-tests.sh`, third-party-only suppressions);
+- clang-tidy (warnings are errors), clang-format and the simulator's own tests.
 
 ## Roadmap
 
 Implemented: OPC UA → MQTT (v0.1.0, MVP 1), Modbus TCP acquisition (v0.2.0, MVP 2; see
 [docs/MVP2_MODBUS_DESIGN.md](docs/MVP2_MODBUS_DESIGN.md)) and SQLite store-and-forward (MVP 3,
-unreleased; see [docs/MVP3_STORE_AND_FORWARD_DESIGN.md](docs/MVP3_STORE_AND_FORWARD_DESIGN.md)),
-see [CHANGELOG.md](CHANGELOG.md). Planned, not implemented: metrics and observability (MVP 4),
+v0.3.0 release candidate, not yet released; see
+[docs/MVP3_STORE_AND_FORWARD_DESIGN.md](docs/MVP3_STORE_AND_FORWARD_DESIGN.md)), see
+[CHANGELOG.md](CHANGELOG.md). Planned, not implemented: metrics and observability (MVP 4),
 ISA-95 asset modeling, TLS/mTLS and Sparkplug B. See
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#8-planned-evolution-not-implemented).
 
@@ -253,6 +263,8 @@ See:
   store-and-forward)
 - [docs/MVP3_STORE_AND_FORWARD_DESIGN.md](docs/MVP3_STORE_AND_FORWARD_DESIGN.md) (MVP 3 design and
   decisions)
+- [docs/MVP3_PERFORMANCE.md](docs/MVP3_PERFORMANCE.md) (MVP 3 performance and capacity
+  measurements, benchmarks)
 - [docs/DEV_ENVIRONMENT.md](docs/DEV_ENVIRONMENT.md) (building without root or GitHub access)
 - [docs/ISSUES.md](docs/ISSUES.md) (MVP 1 backlog and status)
 - [docs/adr/](docs/adr/) (architecture decision records)

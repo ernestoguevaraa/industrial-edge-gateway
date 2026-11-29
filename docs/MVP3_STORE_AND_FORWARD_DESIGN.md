@@ -1,7 +1,9 @@
 # MVP 3 — SQLite store-and-forward design
 
-Status: Implemented (steps 1–7; unreleased). The sections below are the accepted design; where
-the implementation refines it, see "Implementation notes (step 4)" and the "Done" notes in §12.
+Status: Implemented (steps 1–7) and audited (3.2–3.6); part of the v0.3.0 release candidate,
+not yet released. The sections below are the accepted design; where the implementation refines
+it, see "Implementation notes (step 4)" and the "Done" notes in §12. Effective guarantees: §7.4;
+residual risks: §7.5; measurements: [MVP3_PERFORMANCE.md](MVP3_PERFORMANCE.md).
 User documentation: `docs/ARCHITECTURE.md` §2.8 and `docs/RUNBOOK.md` section 18.\
 Related: [ADR-004](adr/004-publish-pre-encoded-messages.md) (publisher interface change).
 
@@ -790,11 +792,10 @@ With persistence **enabled**:
 
 Documentation that described the old behavior was updated in step 7: `ARCHITECTURE.md` (§1,
 §2.5–§2.8, §3–§8), `RUNBOOK.md` (sections 1, 11, 13, 14 and the new section 18), `README.md`,
-`CHANGELOG.md` and `THIRD_PARTY_NOTICES.md`. Still open, because step 7 was limited to
-documentation files: the code comments of `PublishStatus::NotConnected`
-(`gateway/include/ieg/output/telemetry_publisher.hpp`, "MVP 1 does not retry") and of
-`TelemetryQueue` (`gateway/include/ieg/core/telemetry_queue.hpp`, "The MVP 1 runtime's consumer
-stops popping ..."), which describe only the behavior without persistence.
+`CHANGELOG.md` and `THIRD_PARTY_NOTICES.md`. The code comments of `PublishStatus::NotConnected`
+(`gateway/include/ieg/output/telemetry_publisher.hpp`) and of `TelemetryQueue`
+(`gateway/include/ieg/core/telemetry_queue.hpp`), which described only the behavior without
+persistence, were updated in audit 3.6.
 
 ## 11. Test plan
 
@@ -992,9 +993,21 @@ Implementation notes (step 4), where the implementation refines the design above
   - The outage is simulated with `tests/integration/tcp_proxy.hpp` between the gateway and
     Mosquitto instead of restarting the broker, so the test subscriber (directly on the broker)
     never misses a message and the checks are exact. New end-to-end tests: outage bridged without
-    loss or reordering (largest temperature gap < 2 s with a 500 ms simulator tick), backlog
+    loss or reordering, backlog
     published first after a gateway restart (exactly the stored messages, then only new data),
     unusable store path → exit code 2, disabled persistence → no file.
+  - Acceptance criterion of the outage test, changed in audit 3.6: it first required the largest
+    gap between consecutive `source_timestamp`s of the oven temperature to stay below 2 s. That
+    measured the simulator and OPC UA sampling, not the gateway: in the tests the simulator ticks
+    every 100 ms, the client samples every 200 ms (so half of the values are never acquired, by
+    design), and the acquisition stalls for about 0.8 s now and then (1 of 10 unloaded runs, 4 of
+    30 under CPU load, before, during and after the outage alike); one run failed at 2 019 ms with
+    no loss in the gateway's counters. The test now checks the contract directly: the distinct
+    messages the subscriber received plus the backlog left at shutdown equal the valued points
+    the gateway acquired (`received - no_value`), points were acquired during the outage and after
+    it, and the order holds. A mutation that silently drops one replayed message fails it (102 of
+    103); 50 runs with eight CPU-bound processes in parallel and 20 runs without them (a parallel
+    build still running) all passed.
   - `docker/gateway/Dockerfile`: `/var/lib/ieg` owned by the `gateway` user (created with an
     explicit `--user-group`). No `VOLUME` instruction (it would create anonymous volumes).
   - `configs/gateway.persistence.example.yaml` (the MVP 1 demo configuration plus `persistence:`)

@@ -1,9 +1,11 @@
 # Changelog
 
-## Unreleased — MVP 3: SQLite store-and-forward
+## v0.3.0 — MVP 3: SQLite store-and-forward (release candidate, not yet tagged)
 
-Design, decisions and tests: [docs/MVP3_STORE_AND_FORWARD_DESIGN.md](docs/MVP3_STORE_AND_FORWARD_DESIGN.md);
-operation: [docs/RUNBOOK.md](docs/RUNBOOK.md) section 18.
+Release notes and upgrade guide: [RELEASE_NOTES_v0.3.0.md](RELEASE_NOTES_v0.3.0.md). Design,
+decisions and tests: [docs/MVP3_STORE_AND_FORWARD_DESIGN.md](docs/MVP3_STORE_AND_FORWARD_DESIGN.md);
+operation: [docs/RUNBOOK.md](docs/RUNBOOK.md) section 18; measurements:
+[docs/MVP3_PERFORMANCE.md](docs/MVP3_PERFORMANCE.md).
 
 ### Added
 
@@ -54,6 +56,17 @@ operation: [docs/RUNBOOK.md](docs/RUNBOOK.md) section 18.
   gateway restart.
 - `docs/DEV_ENVIRONMENT.md`: a build and test environment without root or GitHub access.
 - Build prerequisite: `libsqlite3-dev` (SQLite >= 3.35, checked by CMake).
+- CI: AddressSanitizer + UndefinedBehaviorSanitizer + LeakSanitizer and ThreadSanitizer jobs over
+  the complete test suite (`scripts/ci/sanitizer-tests.sh`, reproducible locally; TSan
+  suppressions for third-party reports only, each justified in
+  `scripts/ci/tsan-suppressions.txt`); the Compose smoke test of the persistence demo
+  (`scripts/compose-mvp3-smoke-test.sh`, job `compose-demo-mvp3`), which checks the SQLite store
+  itself across a broker outage and a gateway recreation; a CTest timeout (120 s per test) and job
+  timeouts.
+- Benchmarks of the store-and-forward path (`-DGATEWAY_BUILD_BENCHMARKS=ON`, off by default; not
+  run by CTest or CI): `gateway/bench/store_bench.cpp`, `bench/run-store-bench.sh`,
+  `bench/e2e-replay.sh`, `bench/report.py`; results in `docs/MVP3_PERFORMANCE.md`, sizing in
+  RUNBOOK 18.2a.
 
 ### Changed
 
@@ -68,8 +81,25 @@ operation: [docs/RUNBOOK.md](docs/RUNBOOK.md) section 18.
   image installs `libsqlite3-0` and provides `/var/lib/ieg` for the `gateway` user (created with an
   explicit user group).
 - Without `persistence`, runtime behavior, stats values and log lines are unchanged.
+- CI: clang-tidy warnings in project code are errors (`WarningsAsErrors: '*'`); the integration
+  tests fail instead of skipping when `IEG_MOSQUITTO` or `IEG_SIMULATOR_PYTHON` is missing and
+  `IEG_REQUIRE_INTEGRATION=1` (set in CI, checked by `scripts/ci/check-integration-prereqs.sh`).
+- Tests: helper processes of the integration tests (simulator, broker, gateway) are killed with
+  their test process (`PR_SET_PDEATHSIG`) instead of outliving a crashed test.
+- `GatewayEndToEnd.StoreAndForwardBridgesABrokerOutageWithoutLossOrReordering` checks for loss by
+  counting (every point the gateway acquired reached the subscriber or the store) instead of a
+  2-second limit on gaps between source timestamps, which measured the simulator and OPC UA
+  sampling and failed intermittently (2 019 ms once) without any loss.
 
-## v0.2.0 — MVP 2: Modbus TCP acquisition (release candidate, not yet tagged)
+### Fixed during the release audits
+
+- The end-to-end tests' TCP proxy read past its poll array for a connection accepted in the same
+  poll round (found by AddressSanitizer; could stall the proxy and the outage tests).
+- Intermittent test failures from reading runtime counters before the consumer had counted the
+  observed publish, and from a log assertion that depended on how a slow test split its points
+  into store batches.
+
+## v0.2.0 — MVP 2: Modbus TCP acquisition
 
 Release notes and upgrade guide: [RELEASE_NOTES_v0.2.0.md](RELEASE_NOTES_v0.2.0.md).
 

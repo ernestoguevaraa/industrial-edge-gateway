@@ -5,15 +5,19 @@ Measurements of the SQLite store-and-forward path (`SqliteMessageStore`, `StoreF
 (gateway code unchanged by this audit). The benchmarks use the real store and the real
 publisher, never mocks, and are not part of CTest or of the mandatory CI jobs.
 
-**Summary.** On this host SQLite is not the bottleneck at any rate the gateway acquires: with the
-consumer's batching it sustains 20 000 messages/s (20 times the 1 000/s target) with 10 % of one
-core and `sync: full`. The end-to-end replay is bounded by QoS 1 publishing with one PUBACK at a
-time (about 0.1 ms per message on loopback) plus, with `sync: full`, one fsync per acknowledged
-batch of 100: 6 100 messages/s for short replays, 3 000/s sustained. The physical store is up to
-about 1.4 times `max_bytes` plus a 4 MiB write-ahead log, never shrinks, and reuses its free
-pages. A full disk blocks the replay, because deleting also needs disk space; it recovers as soon
-as space is available, without losing the backlog. No reproducible defect or severe degradation
-of the gateway was found; the implementation and its defaults are unchanged.
+**Summary.** Every figure below was measured on one development laptop (§1) and is an
+observation of that host, **not a guarantee or specification of the product**; repeat the
+benchmarks (§2) on the target hardware before sizing a deployment. On this host SQLite is not the
+bottleneck at any rate the gateway acquires: with the consumer's batching it sustained 20 000
+messages/s for 30 s (20 times the 1 000/s target) with 10 % of one core and `sync: full`. The
+end-to-end replay is bounded by QoS 1 publishing with one PUBACK at a time (about 0.1 ms per
+message on loopback) plus, with `sync: full`, one fsync per acknowledged batch of 100: about
+6 100 messages/s for short replays and about 3 000/s sustained on this host. The physical store
+was observed at up to about 1.36 times `max_bytes` plus a 4 MiB write-ahead log; it never shrinks
+and reuses its free pages. A full disk blocks the replay, because deleting also needs disk space;
+the stored backlog is kept and the store recovers as soon as space is available, but new
+telemetry acquired meanwhile is not stored (§7a). No reproducible defect or severe degradation of
+the gateway was found; the implementation and its defaults are unchanged.
 
 ## 1. Conditions
 
@@ -28,7 +32,8 @@ of the gateway was found; the implementation and its defaults are unchanged.
 | Broker | Mosquitto 2.0.18 on loopback, `persistence false` |
 | Messages | topic 43 bytes, compact JSON payload 204 bytes (median of real telemetry from the MVP 3 smoke test: 246 bytes per message); 1 KiB payloads for the byte-limit case |
 | Consumer defaults | `spill_batch` 500, `spill_interval` 1 s, `replay_batch` 100, `max_attempts` 10 |
-| Repetitions | 3 per configuration after a discarded warm-up run; tables show the median and (min-max) |
+| Repetitions | 3 per configuration after a discarded warm-up run; tables show the median over the runs and (min-max) where the runs differ |
+| Percentiles | nearest-rank (lower) over the samples of one run; `n` is the number of samples per run. With fewer than 100 samples p95 and p99 are order statistics next to the maximum (for n = 15 both are the second-largest value) and must not be read as stable tail estimates |
 
 Two properties of this host dominate some numbers and must be considered before applying them to
 the target hardware:
@@ -80,23 +85,28 @@ keeps the received messages in memory and writes them only after the run.
 `enqueue()` per message, for comparison only (the gateway never stores that way). "Persist" is
 the time from a message's arrival to its commit, so it includes the batching wait.
 
-| sync | mode | target/s | achieved/s | commits/s | commit p50 / p95 / p99 ms | persist p50 / p99 ms | CPU % of one core |
-|---|---|---|---|---|---|---|---|
-| full | batch | 100 | 100.0 | 1.0 | 11.4 / 19.5 / 19.5 | 509 / 1 009 | 0.4 |
-| full | batch | 500 | 499.8 | 1.0 | 11.8 / 21.0 / 21.0 | 514 / 1 004 | 2.0 |
-| full | batch | 1 000 | 999.0 | 2.0 | 12.2 / 20.3 / 20.5 | 265 / 511 | 3.4 |
-| full | batch | 20 000 (30 s) | 19 998 | 40.0 | 3.4 / 6.4 / 21.7 | 16.7 / 42.7 | 10.4 |
-| normal | batch | 100 | 100.1 | 1.0 | 0.46 / 0.60 / 0.60 | 491 / 991 | 0.4 |
-| normal | batch | 500 | 500.0 | 1.0 | 1.26 / 1.53 / 1.53 | 501 / 991 | 1.6 |
-| normal | batch | 1 000 | 1 000.0 | 2.0 | 1.14 / 1.53 / 14.2 | 252 / 497 | 2.8 |
-| normal | batch | 20 000 (30 s) | 20 000 | 40.0 | 0.55 / 3.2 / 25.6 | 13.7 / 40.9 | 9.8 |
-| full | single | 100 | 100.0 | 100.0 | 3.45 / 7.50 / 8.16 | 3.7 / 87.6 | 2.8 |
-| full | single | 500 | **346** (342-354) | 346 | 2.66 / 5.00 / 6.18 | **4 032 / 6 628** | 4.6 |
-| full | single | 1 000 | **250** (221-361) | 250 | 4.15 / 4.99 / 6.14 | **19 441 / 44 520** | 4.1 |
-| normal | single | 1 000 | 999.3 | 999.3 | 0.06 / 0.07 / 0.10 | 0.3 / 13.7 | 8.1 |
+| sync | mode | target/s | achieved/s | commits/s | n commits | commit p50 / p95 / p99 ms | n messages | persist p50 / p99 ms | CPU % of one core |
+|---|---|---|---|---|---|---|---|---|---|
+| full | batch | 100 | 100.0 | 1.0 | 15 | 11.4 / (19.5) / (19.5) | 1 500 | 509 / 1 009 | 0.4 |
+| full | batch | 500 | 499.8 | 1.0 | 15 | 11.8 / (21.0) / (21.0) | 7 500 | 514 / 1 004 | 2.0 |
+| full | batch | 1 000 | 999.0 | 2.0 | 30 | 12.2 / (20.3) / (20.5) | 15 000 | 265 / 511 | 3.4 |
+| full | batch | 20 000 (30 s, 1 run) | 19 998 | 40.0 | 1 200 | 3.4 / 6.4 / 21.7 | 600 000 | 16.7 / 42.7 | 10.4 |
+| normal | batch | 100 | 100.1 | 1.0 | 15 | 0.46 / (0.60) / (0.60) | 1 500 | 491 / 991 | 0.4 |
+| normal | batch | 500 | 500.0 | 1.0 | 15 | 1.26 / (1.53) / (1.53) | 7 500 | 501 / 991 | 1.6 |
+| normal | batch | 1 000 | 1 000.0 | 2.0 | 30 | 1.14 / (1.53) / (14.2) | 15 000 | 252 / 497 | 2.8 |
+| normal | batch | 20 000 (30 s, 1 run) | 20 000 | 40.0 | 1 200 | 0.55 / 3.2 / 25.6 | 600 000 | 13.7 / 40.9 | 9.8 |
+| full | single | 100 | 100.0 | 100.0 | 1 500 | 3.45 / 7.50 / 8.16 | 1 500 | 3.7 / 87.6 | 2.8 |
+| full | single | 500 | **346** (342-354) | 346 | about 5 200 | 2.66 / 5.00 / 6.18 | about 5 200 | **4 032 / 6 628** | 4.6 |
+| full | single | 1 000 | **250** (221-361) | 250 | about 3 700 | 4.15 / 4.99 / 6.14 | about 3 700 | **19 441 / 44 520** | 4.1 |
+| normal | single | 1 000 | 999.3 | 999.3 | 15 000 | 0.06 / 0.07 / 0.10 | 15 000 | 0.3 / 13.7 | 8.1 |
 
-Ranges over the 3 runs are narrow (for example commit p50 at 1 000/s full: 10.4-17.9 ms; achieved
-rates within 0.1 %); the full tables with ranges come from `bench/report.py`.
+Values in parentheses come from fewer than 100 samples (n commits): they are the second- or
+third-largest commit of the run, not a tail estimate. The persist latencies of `mode=batch` are per message,
+but messages of one batch share the batch's commit, so they are not independent samples; their
+distribution is shaped by the spill interval (uniform waiting time of up to 1 s). Ranges over the
+3 runs are narrow (for example commit p50 at 1 000/s full: 10.4-17.9 ms; achieved rates within
+0.1 %); the full tables with ranges come from `bench/report.py`. The two 20 000/s rows are single
+30-second runs.
 
 - With the consumer's batching every target rate is met with large margin, in both sync modes.
   The 500-1 000 ms persist latency is the spill interval (design D6), not storage cost: while
@@ -111,18 +121,20 @@ Closed loop, as fast as possible, 20 000 messages per run (1 000 for batch 1 wit
 These are short runs (under 1 s for most), i.e. burst capacity on an unthrottled CPU; the 30 s
 run at 20 000/s above is the sustained check.
 
-| sync | batch | messages/s | commits/s | commit p50 / p99 ms |
-|---|---|---|---|---|
-| full | 1 | 231 | 231 | 3.33 / 7.74 |
-| full | 10 | 2 942 | 294 | 3.04 / 7.11 |
-| full | 100 | 23 478 | 235 | 3.46 / 7.19 |
-| full | 500 | 94 190 (83 014-98 758) | 188 | 5.89 / 9.06 |
-| full | 1 000 | 166 165 | 166 | 5.94 / 6.84 |
-| normal | 1 | 33 718 | 33 718 | 0.01 / 0.02 |
-| normal | 10 | 160 766 | 16 077 | 0.01 / 0.05 |
-| normal | 100 | 425 709 | 4 257 | 0.08 / 2.49 |
-| normal | 500 | 611 945 | 1 224 | 0.39 / 2.64 |
-| normal | 1 000 | 586 452 | 586 | 0.77 / 3.13 |
+| sync | batch | n commits | messages/s | commits/s | commit p50 / p99 ms |
+|---|---|---|---|---|---|
+| full | 1 | 1 000 | 231 | 231 | 3.33 / 7.74 |
+| full | 10 | 2 000 | 2 942 | 294 | 3.04 / 7.11 |
+| full | 100 | 200 | 23 478 | 235 | 3.46 / 7.19 |
+| full | 500 | 40 | 94 190 (83 014-98 758) | 188 | 5.89 / (9.06) |
+| full | 1 000 | 20 | 166 165 | 166 | 5.94 / (6.84) |
+| normal | 1 | 20 000 | 33 718 | 33 718 | 0.01 / 0.02 |
+| normal | 10 | 2 000 | 160 766 | 16 077 | 0.01 / 0.05 |
+| normal | 100 | 200 | 425 709 | 4 257 | 0.08 / 2.49 |
+| normal | 500 | 40 | 611 945 | 1 224 | 0.39 / (2.64) |
+| normal | 1 000 | 20 | 586 452 | 586 | 0.77 / (3.13) |
+
+Values in parentheses: fewer than 100 commits per run (the second-largest value of the run).
 
 - With `sync: full` the cost is the flush: about 230 commits/s regardless of size up to 100
   messages, so throughput grows linearly with the batch; from 500 messages the commit itself
@@ -136,14 +148,16 @@ run at 20 000/s above is the sustained check.
 Backlog written beforehand; the store is reopened (the open includes the integrity check), then
 drained as the consumer replays: `peek(100)` and `acknowledge(ids)` until empty, without MQTT.
 
-| sync | backlog | open ms | messages/s | drain s | peek p50 ms | ack p50 / p99 ms |
-|---|---|---|---|---|---|---|
-| full | 1 000 | 0.9 | 15 505 | 0.06 | 0.059 | 5.89 / 6.29 |
-| full | 10 000 | 2.8 | 17 701 | 0.56 | 0.073 | 5.88 / 10.6 |
-| full | 100 000 | 25.1 | 28 330 | 3.53 | 0.060 | 3.14 / 9.20 |
-| normal | 1 000 | 0.8 | 118 634 | 0.01 | 0.029 | 0.29 / 0.41 |
-| normal | 10 000 | 3.1 | 228 973 | 0.04 | 0.024 | 0.21 / 5.27 |
-| normal | 100 000 | 25.1 | 262 144 | 0.38 | 0.023 | 0.20 / 8.78 |
+| sync | backlog | n acknowledges | open ms | messages/s | drain s | peek p50 ms | ack p50 / p99 ms |
+|---|---|---|---|---|---|---|---|
+| full | 1 000 | 10 | 0.9 | 15 505 | 0.06 | 0.059 | 5.89 / (6.29) |
+| full | 10 000 | 100 | 2.8 | 17 701 | 0.56 | 0.073 | 5.88 / 10.6 |
+| full | 100 000 | 1 000 | 25.1 | 28 330 | 3.53 | 0.060 | 3.14 / 9.20 |
+| normal | 1 000 | 10 | 0.8 | 118 634 | 0.01 | 0.029 | 0.29 / (0.41) |
+| normal | 10 000 | 100 | 3.1 | 228 973 | 0.04 | 0.024 | 0.21 / 5.27 |
+| normal | 100 000 | 1 000 | 25.1 | 262 144 | 0.38 | 0.023 | 0.20 / 8.78 |
+
+Values in parentheses: 10 samples per run (the second-largest value of the run).
 
 The peek is negligible (60 µs for 100 messages); with `sync: full` each acknowledge of 100 costs
 about one flush. Opening a store with 100 000 messages takes 25 ms, dominated by
@@ -182,9 +196,13 @@ same size). Both policies kept the store at its limits while one more limit's wo
   that later writes reuse: refilling to the limit after a full replay did not grow the file.
 - The write-ahead log grows to about 4 MiB (the 1 000-page auto-checkpoint) and stays at that
   size while the store is open (it is not truncated); a clean close checkpoints and removes it.
-- Disk to provision for the store: about **1.4 × `max_bytes` + 8 MiB**, or, when `max_messages`
-  is the binding limit, about **300 bytes × `max_messages` + 8 MiB** for messages like the demo's
-  (the store's B-tree and per-row overhead come on top of the topic and payload bytes).
+- Observed footprint, as a starting point for sizing (an estimate from these runs, not a bound
+  the store enforces or guarantees): about **1.4 × `max_bytes` + 8 MiB**, or, when
+  `max_messages` is the binding limit, about **300 bytes × `max_messages` + 8 MiB** for messages
+  like the demo's. The store limits only the logical bytes; SQLite's B-tree and per-row overhead
+  come on top and depend on the message sizes, the page size and the history of deletions, and
+  a single large transaction can grow the WAL beyond 4 MiB. Measure with the target's own
+  messages (`ieg-store-bench physical payload=<bytes>`) and keep a margin.
 
 ## 7. Replay end to end
 
@@ -227,8 +245,10 @@ third the acknowledge flush. Sustained runs (100 000 messages, about 30 s) run o
 CPU (§1) and reach about 3 000/s in both modes: the publish path is CPU-bound (the MQTT-alone
 benchmark also falls from 11 000/s to a flat 4 300-5 600/s after its first 10 000-20 000
 messages), so the flush saving of `sync: normal` disappears in the noise there. A long replay
-therefore drains at roughly 3 000-6 000 messages/s on this host: a full default backlog of
-100 000 messages in 20-35 s.
+therefore drained at roughly 3 000-6 000 messages/s on this host (a full default backlog of
+100 000 messages in 20-35 s). These are observations of this laptop and loopback MQTT, not
+product figures: a remote broker adds its round-trip time to every message (at 5 ms RTT the
+replay is bounded by about 200 messages/s), and other storage changes the flush cost.
 
 ## 7a. Storage that cannot grow
 
@@ -244,13 +264,20 @@ SQLite: `SQLITE_IOERR_WRITE`; `ENOSPC` would give `SQLITE_FULL`, handled identic
 | write 500 after the drain attempt | fails | fails |
 | write 500 with space restored | ok | ok |
 
-A store on a full disk keeps its backlog intact and readable, but cannot be drained: deleting
-also writes (WAL frames), and a checkpoint cannot complete when the database file cannot grow,
-so the WAL keeps growing (observed 4 to 11 MiB with a 50 000-message backlog in an exploratory
-run of the same scenario, `ieg-store-bench fulldisk backlog=50000`). The gateway then
-stays in MemoryOnly (design D11): live points are published directly with one attempt, delivered
-but unacknowledged ids are kept so nothing is replayed twice, and the store recovers by itself
-once space is free. Keep free space for at least the WAL (about 4 MiB) on the store's filesystem;
+Two kinds of data must be distinguished while the disk is full:
+
+- **The stored backlog** stays intact and readable but cannot be drained: deleting also writes
+  (WAL frames), and a checkpoint cannot complete when the database file cannot grow, so the WAL
+  keeps growing (observed 4 to 11 MiB with a 50 000-message backlog in an exploratory
+run of the same scenario, `ieg-store-bench fulldisk backlog=50000`). Delivered but
+  unacknowledged ids are kept in memory so nothing is replayed twice; nothing of the backlog is
+  lost, and it is replayed once space is free (the store recovers by itself, design D11).
+- **New telemetry** acquired meanwhile is not stored. The gateway stays in MemoryOnly (MVP 2
+  semantics): while the broker is reachable, each live point gets one publish attempt and is lost
+  if that attempt fails retryably (`memory_only_dropped`); while the broker is also unreachable,
+  points wait in the bounded memory queue and the oldest are dropped when it is full
+  (`queue_dropped`), and everything still in memory is lost if the process stops or crashes
+  (`shutdown_dropped` on a clean stop). Keep free space for at least the WAL (about 4 MiB) on the store's filesystem;
 other writers on that filesystem are the real risk, since the store itself stays within its
 limits.
 
