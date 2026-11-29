@@ -387,23 +387,35 @@ long long epoch_ms(const std::string& timestamp)
     return ::testing::AssertionSuccess();
 }
 
-// Largest gap between consecutive distinct source timestamps of `topic`, in milliseconds.
-long long largest_gap_ms(const std::vector<MqttTestSubscriber::Message>& messages,
-                         const std::string& topic)
+// Distinct (topic, payload) pairs: every acquired point once, whatever was published twice
+// (at-least-once). Each point has its own edge_timestamp, so two points never share a payload.
+std::size_t distinct_messages(const std::vector<MqttTestSubscriber::Message>& messages)
 {
-    std::set<long long> times;
+    std::set<std::pair<std::string, std::string>> distinct;
+    for (const auto& message : messages) {
+        distinct.emplace(message.topic, message.payload);
+    }
+    return distinct.size();
+}
+
+// Distinct points whose edge_timestamp (the gateway's acquisition time) lies in [from, to].
+std::size_t acquired_between(const std::vector<MqttTestSubscriber::Message>& messages,
+                             const std::string& from, const std::string& to)
+{
+    const long long first = epoch_ms(from);
+    const long long last = epoch_ms(to);
+    std::set<std::pair<std::string, std::string>> distinct;
     for (const auto& message : messages) {
         const auto json = nlohmann::json::parse(message.payload, nullptr, false);
-        if (message.topic == topic && !json.is_discarded() &&
-            json["source_timestamp"].is_string()) {
-            times.insert(epoch_ms(json["source_timestamp"].get<std::string>()));
+        if (json.is_discarded() || !json["edge_timestamp"].is_string()) {
+            continue;
+        }
+        const long long edge = epoch_ms(json["edge_timestamp"].get<std::string>());
+        if (first <= edge && edge <= last) {
+            distinct.emplace(message.topic, message.payload);
         }
     }
-    long long gap = 0;
-    for (auto it = times.begin(); it != times.end() && std::next(it) != times.end(); ++it) {
-        gap = std::max(gap, *std::next(it) - *it);
-    }
-    return gap;
+    return distinct.size();
 }
 
 // Of messages[from...]: the first `backlog` were acquired before `stopped_at` (edge timestamp),
@@ -675,9 +687,11 @@ TEST_F(GatewayEndToEnd, StoreAndForwardBridgesABrokerOutageWithoutLossOrReorderi
                            log};
     ASSERT_EQ(collect_latest(subscriber, 30s).size(), expected_topics().size()) << read_file(log);
 
+    const auto outage_start = utc_now();
     proxy.set_down(true);
     ASSERT_TRUE(wait_for_log(log, "event=store_forward_enter", 15s)) << read_file(log);
     std::this_thread::sleep_for(3s); // acquisition continues into the store
+    const auto outage_end = utc_now();
     proxy.set_down(false);
     ASSERT_TRUE(wait_for_log(log, "event=store_forward_exit", 30s)) << read_file(log);
     std::this_thread::sleep_for(1s); // Direct mode again
@@ -688,10 +702,21 @@ TEST_F(GatewayEndToEnd, StoreAndForwardBridgesABrokerOutageWithoutLossOrReorderi
     EXPECT_GT(first_number(output, R"(event=store_forward_exit replayed=(\d+))"), 0) << output;
     const auto messages = subscriber.messages();
     EXPECT_TRUE(in_source_order(messages));
-    // The simulator changes the temperature every 500 ms; a gap would mean lost data.
-    const auto gap = largest_gap_ms(messages, "industrial/site01/line01/oven01/temperature");
-    EXPECT_GT(gap, 0);
-    EXPECT_LT(gap, 2000) << output;
+    // No loss: every valued point the gateway acquired reached the subscriber (at least once) or,
+    // at shutdown, the store. Counted from the gateway's own totals rather than inferred from
+    // timestamp gaps, which mostly measure the simulator and OPC UA sampling (the client samples
+    // every 200 ms a value that changes every 100 ms, and the acquisition stalls for up to about
+    // a second now and then, independently of MQTT).
+    const auto received = first_number(output, R"(event=stopped delivered=\d+ received=(\d+))");
+    const auto no_value = first_number(output, R"(event=stopped .* no_value=(\d+))");
+    const auto left_stored = first_number(output, R"(event=stopped .* backlog_messages=(\d+))");
+    ASSERT_GT(received, 0) << output;
+    EXPECT_EQ(static_cast<long long>(distinct_messages(messages)) + left_stored,
+              received - no_value)
+        << output;
+    // Acquisition went on during the outage (stored, then replayed) and after it (live again).
+    EXPECT_GT(acquired_between(messages, outage_start, outage_end), 0U) << output;
+    EXPECT_GT(acquired_between(messages, outage_end, utc_now()), 0U) << output;
 }
 
 TEST_F(GatewayEndToEnd, StoredBacklogSurvivesAGatewayRestartAndIsPublishedBeforeNewData)
