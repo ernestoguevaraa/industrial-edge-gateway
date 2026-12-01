@@ -268,6 +268,7 @@ See:
 - [docs/DEV_ENVIRONMENT.md](docs/DEV_ENVIRONMENT.md) (building without root or GitHub access)
 - [docs/ISSUES.md](docs/ISSUES.md) (MVP 1 backlog and status)
 - [docs/adr/](docs/adr/) (architecture decision records)
+- [docs/references/](docs/references/README.md) (protocol specifications and verified implementation notes; FINS/UDP reference for planned MVP 4)
 - [CHANGELOG.md](CHANGELOG.md)
 - [CONTRIBUTING.md](CONTRIBUTING.md)
 
