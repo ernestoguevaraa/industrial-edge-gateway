@@ -429,6 +429,34 @@ Stopping the gateway can take up to one Modbus request timeout (`timeout_ms`) pe
 parallel across devices, or one connect attempt; with host names, DNS resolution has no
 guaranteed upper bound.
 
+### Omron FINS/UDP device not delivering data
+
+A FINS device (`fins.devices`, see `configs/gateway.fins.example.yaml` and
+`docs/MVP4_FINS_DESIGN.md`) is a source of its own. FINS/UDP has no connection: `Connected` means
+the PLC answered a read, `Disconnected` that a poll cycle ended without an answer, e.g.
+
+```text
+info    [runtime] event=source_started source_id=line1-cj2h protocol=fins_udp target=192.0.2.10:9600 items=6
+warning [runtime] event=connection_state component=fins_udp source_id=line1-cj2h target=192.0.2.10:9600 state=Disconnected detail="timeout: no matching response within 500 ms (SID 0x02)" transitions=1
+```
+
+Only Memory Area Read (`01 01`) of DM words is ever sent. A timeout is retried once at once
+(`retry.max_attempts`); after 3 consecutive cycles without any successful read the polling
+interval backs off (1 s doubling up to 60 s, with jitter) until the PLC answers again. Typical
+causes of `timeout`: wrong host/port, FINS node numbers (`plc.node`, `gateway.node`) that do not
+match the PLC's FINS settings, a firewall, or an Ethernet unit that answers to a fixed UDP port
+(set `local_port`, e.g. 9600). If the timeout detail says `discarded N datagram(s), last:
+unexpected_sender`, answers arrive from another address or port than `host:port`;
+`route_mismatch` means the node/network/unit fields of the answers do not match the configuration.
+Points that could not be read are not published; they appear in `event=no_value_updates` with
+`diagnostic` `timeout`, `send_failed`, `receive_failed`, `malformed_response`,
+`fins_end_code_0xNNNN` or `decode_<reason>`. For a PLC-reported failure `last_status` is the raw
+16-bit FINS end code (e.g. `0x00001103`): look it up in Omron W342 for the installed device; the
+gateway deliberately does not interpret it, and every nonzero end code is a failed read. FINS
+points never have a source timestamp.
+
+Stopping the gateway can take up to one FINS request timeout (`timeout_ms`) per device.
+
 ## 14. Shutdown
 
 Stop and remove the demo (containers and network):

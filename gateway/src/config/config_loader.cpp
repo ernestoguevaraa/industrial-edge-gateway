@@ -146,6 +146,24 @@ constexpr std::array<EnumName<ModbusWordOrder>, 2> kModbusWordOrders{{
     {"low_word_first", ModbusWordOrder::LowWordFirst},
 }};
 
+constexpr std::array<EnumName<FinsDataType>, 6> kFinsTypes{{
+    {"bool", FinsDataType::Bool},
+    {"uint16", FinsDataType::UInt16},
+    {"int16", FinsDataType::Int16},
+    {"uint32", FinsDataType::UInt32},
+    {"int32", FinsDataType::Int32},
+    {"float32", FinsDataType::Float32},
+}};
+
+constexpr std::array<EnumName<FinsWordOrder>, 2> kFinsWordOrders{{
+    {"high_word_first", FinsWordOrder::HighWordFirst},
+    {"low_word_first", FinsWordOrder::LowWordFirst},
+}};
+
+// FINS limits (docs/MVP4_FINS_DESIGN.md §8): CJ2 defaults are the maximums accepted here.
+constexpr std::int64_t kMaxFinsWordsPerRead = 999;
+constexpr std::int64_t kMaxFinsDmAreaWords = 65'536;
+
 constexpr std::array<EnumName<StoreOverflow>, 2> kStoreOverflows{{
     {"drop_oldest", StoreOverflow::DropOldest},
     {"reject_new", StoreOverflow::RejectNew},
@@ -493,13 +511,14 @@ private:
         if (root.IsNull()) {
             add_error(root.Mark(), "",
                       "configuration is empty; expected a mapping with key mqtt and at least one "
-                      "acquisition source (opcua with assets, and/or modbus)");
+                      "acquisition source (opcua with assets, and/or modbus, and/or fins)");
             return config;
         }
         if (!expect_map(root, "")) {
             return config;
         }
-        check_keys(root, "", {"opcua", "mqtt", "runtime", "persistence", "assets", "modbus"});
+        check_keys(root, "",
+                   {"opcua", "mqtt", "runtime", "persistence", "assets", "modbus", "fins"});
 
         const auto opcua = field(root, "opcua", "", false);
         if (opcua) {
@@ -522,12 +541,18 @@ private:
         if (modbus) {
             config.modbus = parse_modbus(*modbus);
         }
-        check_sources(root, opcua.has_value(), assets.has_value(), modbus.has_value());
+        const auto fins = field(root, "fins", "", false);
+        if (fins) {
+            config.fins = parse_fins(*fins);
+        }
+        check_sources(root, opcua.has_value(), assets.has_value(),
+                      modbus.has_value() || fins.has_value());
         return config;
     }
 
     // OPC UA is configured by opcua + assets together; at least one source must exist.
-    void check_sources(const YAML::Node& root, bool opcua, bool assets, bool modbus)
+    // `polled` is true when a modbus or fins section is present.
+    void check_sources(const YAML::Node& root, bool opcua, bool assets, bool polled)
     {
         if (opcua && !assets) {
             add_error(root.Mark(), "",
@@ -535,10 +560,10 @@ private:
         } else if (assets && !opcua) {
             add_error(root.Mark(), "",
                       "missing required key 'opcua' (required when 'assets' is configured)");
-        } else if (!opcua && !modbus) {
+        } else if (!opcua && !polled) {
             add_error(root.Mark(), "",
                       "no acquisition source configured; expected 'opcua' with 'assets' "
-                      "(OPC UA) and/or 'modbus' (Modbus TCP)");
+                      "(OPC UA) and/or 'modbus' (Modbus TCP) and/or 'fins' (Omron FINS/UDP)");
         }
     }
 
@@ -816,7 +841,7 @@ private:
                 read_integer(node, "unit_id", path, 1, 255, "an integer between 1 and 255")) {
             device.unit_id = static_cast<std::uint8_t>(*unit_id);
         }
-        parse_modbus_timing(node, path, device);
+        parse_poll_timing(node, path, device.poll_interval, device.timeout);
         if (const auto points = field(node, "points", path, true)) {
             const auto points_path = child_path(path, "points");
             if (expect_non_empty_sequence(*points, points_path, "point")) {
@@ -830,25 +855,28 @@ private:
         return device;
     }
 
-    void parse_modbus_timing(const YAML::Node& node, const std::string& path,
-                             ModbusDeviceConfig& device)
+    // poll_interval_ms and timeout_ms of a polled device (Modbus TCP, FINS/UDP): same ranges and
+    // the same rule for both protocols. `poll_interval` and `timeout` hold the defaults on entry.
+    void parse_poll_timing(const YAML::Node& node, const std::string& path,
+                           std::chrono::milliseconds& poll_interval,
+                           std::chrono::milliseconds& timeout)
     {
         if (const auto poll = read_integer(node, "poll_interval_ms", path, 100, 3'600'000,
                                            "an integer between 100 and 3600000", false)) {
-            device.poll_interval = std::chrono::milliseconds{*poll};
+            poll_interval = std::chrono::milliseconds{*poll};
         }
-        const auto timeout = read_marked_integer(node, "timeout_ms", path, 10, 60'000,
-                                                 "an integer between 10 and 60000", false);
-        if (!timeout) {
+        const auto explicit_timeout = read_marked_integer(node, "timeout_ms", path, 10, 60'000,
+                                                          "an integer between 10 and 60000", false);
+        if (!explicit_timeout) {
             // Only an explicit timeout can conflict with the poll interval.
-            device.timeout = std::min(device.timeout, device.poll_interval);
+            timeout = std::min(timeout, poll_interval);
             return;
         }
-        device.timeout = std::chrono::milliseconds{timeout->value};
-        if (device.timeout > device.poll_interval) {
-            add_error(timeout->mark, child_path(path, "timeout_ms"),
-                      std::format("{} ms must not exceed poll_interval_ms ({} ms)",
-                                  device.timeout.count(), device.poll_interval.count()));
+        timeout = std::chrono::milliseconds{explicit_timeout->value};
+        if (timeout > poll_interval) {
+            add_error(explicit_timeout->mark, child_path(path, "timeout_ms"),
+                      std::format("{} ms must not exceed poll_interval_ms ({} ms)", timeout.count(),
+                                  poll_interval.count()));
         }
     }
 
@@ -952,12 +980,319 @@ private:
         }
     }
 
+    // ---- Omron FINS/UDP -------------------------------------------------------------------------
+
+    FinsConfig parse_fins(const YAML::Node& node)
+    {
+        constexpr std::string_view path = "fins";
+        FinsConfig fins;
+        if (!expect_map(node, path)) {
+            return fins;
+        }
+        check_keys(node, path, {"devices"});
+        if (const auto devices = field(node, "devices", path, true)) {
+            if (expect_non_empty_sequence(*devices, "fins.devices", "device")) {
+                std::size_t index = 0;
+                for (const auto& device : *devices) {
+                    fins.devices.push_back(
+                        parse_fins_device(device, std::format("fins.devices[{}]", index++)));
+                }
+            }
+        }
+        return fins;
+    }
+
+    FinsDeviceConfig parse_fins_device(const YAML::Node& node, const std::string& path)
+    {
+        FinsDeviceConfig device;
+        if (!expect_map(node, path)) {
+            return device;
+        }
+        check_keys(node, path,
+                   {"source_id", "host", "port", "local_port", "plc", "gateway", "poll_interval_ms",
+                    "timeout_ms", "max_words_per_read", "dm_area_words", "max_gap_words", "retry",
+                    "points"});
+        parse_source_id(node, path, device.source_id);
+        if (const auto host = read_string(node, "host", path)) {
+            check_host(*host, child_path(path, "host"));
+            device.host = host->value;
+        }
+        if (const auto port = read_integer(node, "port", path, 1, 65'535,
+                                           "an integer between 1 and 65535", false)) {
+            device.port = static_cast<std::uint16_t>(*port);
+        }
+        parse_fins_local_port(node, path, device);
+        const auto plc = parse_fins_node(node, "plc", path);
+        const auto gateway = parse_fins_node(node, "gateway", path);
+        device.plc = plc ? plc->value : device.plc;
+        device.gateway = gateway ? gateway->value : device.gateway;
+        if (plc && gateway && plc->value.network == gateway->value.network &&
+            plc->value.node == gateway->value.node) {
+            add_error(gateway->mark, child_path(path, "gateway"),
+                      std::format("must be a different FINS node than plc (both network {}, "
+                                  "node {})",
+                                  plc->value.network, plc->value.node));
+        }
+        parse_poll_timing(node, path, device.poll_interval, device.timeout);
+        parse_fins_limits(node, path, device);
+        if (const auto retry = field(node, "retry", path, false)) {
+            parse_fins_retry(*retry, child_path(path, "retry"), device);
+        }
+        if (const auto points = field(node, "points", path, true)) {
+            const auto points_path = child_path(path, "points");
+            if (expect_non_empty_sequence(*points, points_path, "point")) {
+                std::size_t index = 0;
+                for (const auto& point : *points) {
+                    device.points.push_back(parse_fins_point(
+                        point, std::format("{}[{}]", points_path, index++), device));
+                }
+            }
+        }
+        return device;
+    }
+
+    // 0 = ephemeral. A fixed port can be bound by one socket only, so it is unique per gateway.
+    void parse_fins_local_port(const YAML::Node& node, const std::string& path,
+                               FinsDeviceConfig& device)
+    {
+        const auto local = read_marked_integer(node, "local_port", path, 0, 65'535,
+                                               "an integer between 0 (ephemeral) and 65535", false);
+        if (!local) {
+            return;
+        }
+        device.local_port = static_cast<std::uint16_t>(local->value);
+        if (local->value != 0) {
+            check_unique(
+                fins_local_port_first_seen_, local->value, child_path(path, "local_port"),
+                local->mark,
+                std::format("local_port {} is used by more than one FINS device", local->value));
+        }
+    }
+
+    // "plc" / "gateway": { network: 0..127 (default 0), node: 1..254, unit: 0..255 (default 0) }.
+    std::optional<Marked<FinsNodeAddress>>
+    parse_fins_node(const YAML::Node& parent, std::string_view key, const std::string& path)
+    {
+        const auto node = field(parent, key, path, true);
+        if (!node) {
+            return std::nullopt;
+        }
+        const auto node_path = child_path(path, key);
+        if (!expect_map(*node, node_path)) {
+            return std::nullopt;
+        }
+        check_keys(*node, node_path, {"network", "node", "unit"});
+        FinsNodeAddress address;
+        const auto network = read_integer(*node, "network", node_path, 0, 127,
+                                          "an integer between 0 (local network) and 127", false);
+        const auto number =
+            read_integer(*node, "node", node_path, 1, 254, "an integer between 1 and 254");
+        const auto unit =
+            read_integer(*node, "unit", node_path, 0, 255, "an integer between 0 and 255", false);
+        address.network = network ? static_cast<std::uint8_t>(*network) : address.network;
+        address.unit = unit ? static_cast<std::uint8_t>(*unit) : address.unit;
+        if (!number) {
+            return std::nullopt;
+        }
+        address.node = static_cast<std::uint8_t>(*number);
+        return Marked<FinsNodeAddress>{.value = address, .mark = node->Mark()};
+    }
+
+    void parse_fins_limits(const YAML::Node& node, const std::string& path,
+                           FinsDeviceConfig& device)
+    {
+        if (const auto words = read_integer(
+                node, "max_words_per_read", path, 1, kMaxFinsWordsPerRead,
+                std::format("an integer between 1 and {}", kMaxFinsWordsPerRead), false)) {
+            device.max_words_per_read = static_cast<std::uint16_t>(*words);
+        }
+        if (const auto area = read_integer(
+                node, "dm_area_words", path, 1, kMaxFinsDmAreaWords,
+                std::format("an integer between 1 and {} (number of DM words, D0..D(n-1))",
+                            kMaxFinsDmAreaWords),
+                false)) {
+            device.dm_area_words = static_cast<std::uint32_t>(*area);
+        }
+        if (const auto gap = read_integer(
+                node, "max_gap_words", path, 0, kMaxFinsWordsPerRead - 1,
+                std::format("an integer between 0 and {}", kMaxFinsWordsPerRead - 1), false)) {
+            device.max_gap_words = static_cast<std::uint16_t>(*gap);
+        }
+    }
+
+    // retry: { max_attempts: 1..5, retry_delay_ms: 0..5000, retryable_end_codes: ["0x1234"] }
+    void parse_fins_retry(const YAML::Node& node, const std::string& path, FinsDeviceConfig& device)
+    {
+        if (!expect_map(node, path)) {
+            return;
+        }
+        check_keys(node, path, {"max_attempts", "retry_delay_ms", "retryable_end_codes"});
+        if (const auto attempts = read_integer(node, "max_attempts", path, 1, 5,
+                                               "an integer between 1 and 5", false)) {
+            device.max_attempts = static_cast<std::uint8_t>(*attempts);
+        }
+        if (const auto delay = read_integer(node, "retry_delay_ms", path, 0, 5'000,
+                                            "an integer between 0 and 5000", false)) {
+            device.retry_delay = std::chrono::milliseconds{*delay};
+        }
+        const auto codes = field(node, "retryable_end_codes", path, false);
+        if (!codes) {
+            return;
+        }
+        const auto codes_path = child_path(path, "retryable_end_codes");
+        if (!codes->IsSequence()) {
+            add_error(codes->Mark(), codes_path,
+                      std::format("expected a sequence, got {}", kind_of(*codes)));
+            return;
+        }
+        std::set<std::uint16_t> seen;
+        std::size_t index = 0;
+        for (const auto& entry : *codes) {
+            const auto entry_path = std::format("{}[{}]", codes_path, index++);
+            const auto code = parse_end_code(entry, entry_path);
+            if (!code) {
+                continue;
+            }
+            if (!seen.insert(*code).second) {
+                add_error(entry.Mark(), entry_path,
+                          std::format("duplicate end code 0x{:04X}", *code));
+                continue;
+            }
+            device.retryable_end_codes.push_back(*code);
+        }
+    }
+
+    // A nonzero 16-bit end code written as 0x followed by exactly four hex digits.
+    std::optional<std::uint16_t> parse_end_code(const YAML::Node& node, const std::string& path)
+    {
+        constexpr std::string_view expected =
+            "a nonzero FINS end code written as 0x and four hex digits, e.g. \"0x0201\"";
+        if (!node.IsScalar()) {
+            add_error(node.Mark(), path,
+                      std::format("expected {}, got {}", expected, kind_of(node)));
+            return std::nullopt;
+        }
+        const std::string& text = node.Scalar();
+        unsigned value = 0;
+        bool valid = text.size() == 6 && (text.starts_with("0x") || text.starts_with("0X"));
+        if (valid) {
+            const auto* const end = text.data() + text.size();
+            const auto [ptr, ec] = std::from_chars(text.data() + 2, end, value, 16);
+            valid = ec == std::errc{} && ptr == end && value != 0;
+        }
+        if (!valid) {
+            add_error(node.Mark(), path, std::format("expected {}, got '{}'", expected, text));
+            return std::nullopt;
+        }
+        return static_cast<std::uint16_t>(value);
+    }
+
+    FinsPointConfig parse_fins_point(const YAML::Node& node, const std::string& path,
+                                     const FinsDeviceConfig& device)
+    {
+        FinsPointConfig point;
+        if (!expect_map(node, path)) {
+            return point;
+        }
+        check_keys(node, path,
+                   {"asset", "tag", "unit", "dm_address", "type", "word_order", "bit", "scale"});
+        const auto asset = read_string(node, "asset", path);
+        if (asset) {
+            check_asset(*asset, child_path(path, "asset"));
+            point.asset = asset->value;
+        }
+        if (const auto tag = read_string(node, "tag", path)) {
+            check_tag(*tag, child_path(path, "tag"), asset);
+            point.tag = tag->value;
+        }
+        if (const auto unit = read_string(node, "unit", path, false)) {
+            point.unit = unit->value;
+        }
+        const auto address =
+            read_marked_integer(node, "dm_address", path, 0, 65'535,
+                                "a decimal DM word number between 0 and 65535 (D29001 is 29001)");
+        const auto type = read_enum(node, "type", path, kFinsTypes);
+        const auto word_order = read_enum(node, "word_order", path, kFinsWordOrders, false);
+        const auto bit =
+            read_marked_integer(node, "bit", path, 0, 15, "a bit number between 0 and 15", false);
+        const auto scale = read_scale(node, "scale", path);
+
+        point.dm_address = address ? static_cast<std::uint16_t>(address->value) : point.dm_address;
+        point.type = type ? type->value : point.type;
+        point.word_order =
+            word_order ? std::optional{word_order->value} : std::optional<FinsWordOrder>{};
+        point.bit = bit ? std::optional{static_cast<std::uint8_t>(bit->value)}
+                        : std::optional<std::uint8_t>{};
+        point.scale = scale ? std::optional{scale->value} : std::optional<double>{};
+        if (type) {
+            check_fins_type_options(node, path, *type, word_order, bit, scale);
+            if (address) {
+                check_dm_range(path, *address, type->value, device);
+            }
+        }
+        return point;
+    }
+
+    void check_fins_type_options(const YAML::Node& node, const std::string& path,
+                                 const Marked<FinsDataType>& type,
+                                 const std::optional<Marked<FinsWordOrder>>& word_order,
+                                 const std::optional<Marked<std::int64_t>>& bit,
+                                 const std::optional<Marked<double>>& scale)
+    {
+        const auto type_name = name_of(kFinsTypes, type.value);
+        const bool wide = fins_width(type.value) == 2;
+        const bool is_bool = type.value == FinsDataType::Bool;
+        if (wide && !word_order && !node["word_order"].IsDefined()) {
+            add_error(node.Mark(), path,
+                      std::format("missing required key 'word_order' for 32-bit type '{}'; "
+                                  "expected one of: {}",
+                                  type_name, names_of(kFinsWordOrders)));
+        } else if (!wide && word_order) {
+            add_error(word_order->mark, child_path(path, "word_order"),
+                      std::format("is only valid for 32-bit types (uint32, int32, float32), not "
+                                  "'{}'",
+                                  type_name));
+        }
+        if (is_bool && !bit && !node["bit"].IsDefined()) {
+            add_error(node.Mark(), path,
+                      "missing required key 'bit' for type 'bool'; expected a bit number "
+                      "between 0 and 15");
+        } else if (!is_bool && bit) {
+            add_error(bit->mark, child_path(path, "bit"),
+                      std::format("is only valid for type 'bool', not '{}'", type_name));
+        }
+        if (is_bool && scale) {
+            add_error(scale->mark, child_path(path, "scale"), "is not valid for type 'bool'");
+        }
+    }
+
+    // Every word of the point must lie in the device's DM area and fit one read.
+    void check_dm_range(const std::string& path, const Marked<std::int64_t>& address,
+                        FinsDataType type, const FinsDeviceConfig& device)
+    {
+        const auto width = static_cast<std::int64_t>(fins_width(type));
+        const auto last = address.value + width - 1;
+        const auto area = static_cast<std::int64_t>(device.dm_area_words);
+        if (last >= area) {
+            add_error(address.mark, child_path(path, "dm_address"),
+                      std::format("'{}' at dm_address {} needs D{}..D{}, beyond the DM area "
+                                  "D0..D{} (dm_area_words {})",
+                                  name_of(kFinsTypes, type), address.value, address.value, last,
+                                  area - 1, area));
+        } else if (width > device.max_words_per_read) {
+            add_error(address.mark, child_path(path, "dm_address"),
+                      std::format("'{}' needs {} words in one read, but max_words_per_read is {}",
+                                  name_of(kFinsTypes, type), width, device.max_words_per_read));
+        }
+    }
+
     std::string source_name_;
     std::vector<std::string> errors_;
     std::map<std::string, FirstSeen> asset_first_seen_;
     std::map<std::string, FirstSeen> node_id_first_seen_;
     std::map<std::pair<std::string, std::string>, FirstSeen> tag_first_seen_;
     std::map<std::string, FirstSeen> source_first_seen_;
+    std::map<std::int64_t, FirstSeen> fins_local_port_first_seen_;
 };
 
 } // namespace

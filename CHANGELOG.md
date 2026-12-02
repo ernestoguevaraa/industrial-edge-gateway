@@ -1,5 +1,51 @@
 # Changelog
 
+## Unreleased — MVP 4 (in progress): Omron FINS/UDP, read-only
+
+Design, status and validation: [docs/MVP4_FINS_DESIGN.md](docs/MVP4_FINS_DESIGN.md).
+
+### Added
+
+- Step 1: read-only Omron FINS/UDP client library. Defaults decided for CJ2: at most 999 words per
+  read and 32,768 DM words (D00000–D32767), lower limits configurable. `gateway_fins_protocol`:
+  10-byte FINS header, Memory Area Read (`01 01`) request for DM words (`0x82`) — the only command
+  that can be encoded — request validation (count, per-read limit, DM area, 16-bit overflow) and
+  response classification (sender, ICF response bit, reversed route, SID, command echo, raw
+  two-byte end code, exact length). `gateway_fins_udp`: `FinsUdpClient` over POSIX UDP (default
+  port 9600), configurable source and destination FINS addresses, per-request timeout, new SID per
+  request, draining of late or duplicate responses. No third-party dependency.
+- Step 2: DM value decoders (`ieg/fins/dm_decoder.hpp`): `bool` (one bit of a DM word),
+  `uint16`, `int16`, `uint32`, `int32`, `float32` with a required explicit word order
+  (`high_word_first` | `low_word_first`) and optional scale, with the Modbus decoder's value
+  conventions; NaN/infinity and non-finite scaled values are rejected; point options and DM range
+  are validated at configuration time. Retry/backoff policy (`ieg/fins/retry_policy.hpp`):
+  failure classes and actions per error kind, bounded immediate retries (default: one, only after
+  a timeout, 100 ms pause, new SID per attempt), no end code retried unless an operator rule
+  (`{mask, value}`) lists it, cross-cycle backoff after consecutive failed cycles (default: after 3,
+  1 s doubling up to 60 s, never faster than the poll interval), and an interruptible retrying
+  read. Every nonzero end code remains a failed read with the raw 16-bit code kept.
+- Step 3: `OmronFinsSource` (`ieg/fins/omron_fins_source.hpp`, target `gateway_fins_source`), an
+  `IAcquisitionSource` for one PLC.
+  Groups the requested DM points into Memory Area Read blocks (contiguous/overlapping words,
+  optional `max_gap_words`, at most `max_words_per_read`), polls them on a fixed grid on one
+  worker thread, applies the retry policy per block, reports Good values or Bad updates without
+  value (`native_status` = raw end code for PLC-reported failures; diagnostics such as `timeout`,
+  `fins_end_code_0x1234`, `decode_non_finite_value`), ends a cycle when the PLC does not answer,
+  reopens the client after socket failures, backs off after consecutive failed cycles, and
+  reports Connecting/Connected/Disconnected transitions (Connected = the PLC answered).
+- Step 4: **`fins:` configuration section and runtime integration.** Each `fins.devices` entry
+  (`source_id`, `host`, `port`, `local_port`, `plc`/`gateway` FINS node addresses, timing, DM
+  limits, `max_gap_words`, `retry`, `points` with `dm_address`, `type`, `word_order`, `bit`,
+  `scale`) becomes one `OmronFinsSource`; configurations may combine OPC UA, Modbus TCP and FINS
+  in any way (at least one source). Published points carry `"protocol": "fins_udp"` and no source
+  timestamp; failed reads are counted per item with the raw end code as `last_status`. Example:
+  `configs/gateway.fins.example.yaml`; troubleshooting: `docs/RUNBOOK.md`. Existing configurations
+  are unaffected.
+- Standalone build of the FINS module without FetchContent or third-party packages
+  (`standalone/fins/`, `scripts/fins/standalone-check.sh`, optionally with no network at all via
+  `scripts/fins/offline-exec.sh`); the module is also part of the main build and its CTest suite
+  (label `fins`, including an include-whitelist dependency guard).
+
 ## v0.3.0 — MVP 3: SQLite store-and-forward (experimental pre-release)
 
 Release notes and upgrade guide: [RELEASE_NOTES_v0.3.0.md](RELEASE_NOTES_v0.3.0.md). Design,

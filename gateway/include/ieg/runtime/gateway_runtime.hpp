@@ -104,7 +104,7 @@ struct ItemDiagnostics
     std::string tag;
     std::string source_id;
     std::string protocol;
-    // Adapter-native locator (the OPC UA NodeId, or "<asset>/<tag>" for a Modbus point).
+    // Adapter-native locator (the OPC UA NodeId, or "<asset>/<tag>" for a Modbus or FINS point).
     std::string locator;
     std::uint64_t no_value{};
     std::optional<acquisition::NativeStatusCode> last_no_value_status;

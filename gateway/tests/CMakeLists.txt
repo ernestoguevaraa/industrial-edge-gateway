@@ -3,6 +3,7 @@ include(GoogleTest)
 add_executable(
   gateway_tests
   config/config_loader_test.cpp
+  config/fins_config_test.cpp
   config/modbus_config_test.cpp
   config/persistence_config_test.cpp
   core/bounded_queue_test.cpp
@@ -30,6 +31,7 @@ add_executable(
   output/publish_result_test.cpp
   output/telemetry_publisher_mock_test.cpp
   persistence/sqlite_message_store_test.cpp
+  runtime/fins_runtime_test.cpp
   runtime/gateway_runtime_test.cpp
   runtime/multi_source_runtime_test.cpp
   runtime/opcua_source_runtime_test.cpp
@@ -47,6 +49,7 @@ target_link_libraries(
           gateway_modbus_decoder
           gateway_modbus_source
           gateway_modbus_tcp
+          gateway_fins_source
           libmodbus::libmodbus
           gateway_mqtt
           gateway_opcua_api
@@ -63,6 +66,7 @@ target_link_libraries(
 target_compile_definitions(
   gateway_tests PRIVATE IEG_EXAMPLE_CONFIG_PATH="${PROJECT_SOURCE_DIR}/configs/gateway.example.yaml"
                         IEG_MIXED_EXAMPLE_CONFIG_PATH="${PROJECT_SOURCE_DIR}/configs/gateway.mixed.example.yaml"
+                        IEG_FINS_EXAMPLE_CONFIG_PATH="${PROJECT_SOURCE_DIR}/configs/gateway.fins.example.yaml"
                         IEG_PERSISTENCE_EXAMPLE_CONFIG_PATH="${PROJECT_SOURCE_DIR}/configs/gateway.persistence.example.yaml")
 gateway_set_warnings(gateway_tests)
 

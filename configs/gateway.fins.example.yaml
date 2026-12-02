@@ -1,0 +1,96 @@
+# Omron FINS/UDP configuration example (MVP 4, docs/MVP4_FINS_DESIGN.md).
+#
+# Read-only: the gateway only sends Memory Area Read (01 01) requests for DM words (area 0x82).
+# It never writes PLC memory, changes the operating mode or sends any other FINS command.
+#
+# EXAMPLE ONLY. 192.0.2.10 is a documentation address (RFC 5737), the FINS node numbers and the DM
+# register map below are illustrative: take the real values from the PLC's FINS settings and its
+# program's register map, and confirm the polling rate with the plant before connecting to
+# production equipment. FINS/UDP has no authentication or encryption; use an authorized,
+# segmented OT network only. MQTT here is anonymous without TLS (demo broker).
+#
+# FINS conventions:
+#  - plc / gateway are FINS node addresses (network 0 = local network, node 1..254, unit 0 = CPU),
+#    NOT IP addresses. Do not assume the node equals the last octet of the IP address: that
+#    depends on the PLC's FINS/IP conversion setting.
+#  - dm_address is the DM word number in DECIMAL: D29001 is dm_address: 29001.
+#  - Bytes inside each DM word are big-endian (fixed by FINS).
+#  - 32-bit types (uint32, int32, float32) use dm_address and dm_address+1 and require
+#    word_order (never defaulted; take it from the register map):
+#      high_word_first  D[dm_address] = bits 31..16
+#      low_word_first   D[dm_address] = bits 15..0
+#  - bool is one bit of a DM word: bit 0 (least significant) .. 15.
+#  - Without scale, integer types stay integers and float32 is a double; with scale the
+#    published value is raw * scale (a double).
+#  - A failed read (timeout, FINS end code, malformed response) is published as nothing: the
+#    gateway counts it per item with its diagnostic (e.g. fins_end_code_0x1103); it never repeats
+#    an old value.
+
+mqtt:
+  host: "mosquitto"
+  port: 1883
+  qos: 1
+  topic_prefix: "industrial"
+  client_id: "ieg-gateway-fins-01"
+
+fins:
+  devices:
+    - source_id: "line1-cj2h"       # unique among modbus and fins devices; "opcua-main" is reserved
+      host: "192.0.2.10"            # PLC IP address or host name (IPv4)
+      port: 9600                    # optional, default 9600 (the PLC's FINS/UDP port)
+      local_port: 0                 # optional, default 0 = ephemeral; set e.g. 9600 if the Ethernet
+                                    # unit answers to a fixed port instead of the request's port
+      plc:                          # FINS destination (DNA/DA1/DA2)
+        network: 0                  # optional, default 0 (local network), 0..127
+        node: 10                    # required, 1..254
+        unit: 0                     # optional, default 0 (CPU unit)
+      gateway:                      # FINS source = this gateway (SNA/SA1/SA2); node must differ
+        node: 20                    # required, 1..254
+      poll_interval_ms: 1000        # optional, default 1000 (100..3600000)
+      timeout_ms: 500               # optional, default min(1000, poll_interval_ms) (10..60000)
+      max_words_per_read: 999       # optional, default 999 (CJ2), 1..999
+      dm_area_words: 32768          # optional, default 32768 = D0..D32767 (CJ2), 1..65536
+      max_gap_words: 0              # optional, default 0: never read a word no point covers
+      retry:                        # optional
+        max_attempts: 2             # default 2 (one immediate retry, only after a timeout), 1..5
+        retry_delay_ms: 100         # default 100, 0..5000
+        retryable_end_codes: []     # default none; exact codes such as "0x0201", only after
+                                    # checking W342 for the installed device
+      points:
+        # One read D29001..D29006 (contiguous words).
+        - asset: "site01.line01.press03"
+          tag: "state"
+          unit: ""
+          dm_address: 29001         # D29001
+          type: uint16
+        - asset: "site01.line01.press03"
+          tag: "pressure"
+          unit: "bar"
+          dm_address: 29002         # D29002, raw 0..4000 -> 0.0..400.0 bar
+          type: int16
+          scale: 0.1
+        - asset: "site01.line01.press03"
+          tag: "production_count"
+          unit: "units"
+          dm_address: 29003         # D29003..D29004
+          type: uint32
+          word_order: low_word_first
+        - asset: "site01.line01.press03"
+          tag: "cycle_time"
+          unit: "s"
+          dm_address: 29005         # D29005..D29006
+          type: float32
+          word_order: low_word_first
+        # A second read: D29010, two flags in one word.
+        - asset: "site01.line01.press03"
+          tag: "running"
+          unit: ""
+          dm_address: 29010
+          type: bool
+          bit: 0
+        - asset: "site01.line01.press03"
+          tag: "alarm"
+          unit: ""
+          dm_address: 29010
+          type: bool
+          bit: 15

@@ -194,11 +194,119 @@ struct ModbusConfig
     std::vector<ModbusDeviceConfig> devices;
 };
 
+// ---- Omron FINS/UDP (MVP 4) ---------------------------------------------------------------------
+//
+// Read-only DM word reads (Memory Area Read 01 01, area 0x82); see docs/MVP4_FINS_DESIGN.md.
+// Data convention, identical to Modbus registers:
+//  - `dm_address` is the DM word number in DECIMAL: D29001 is dm_address 29001. A 32-bit value
+//    occupies dm_address and dm_address+1.
+//  - Bytes inside each DM word are big-endian on the wire (fixed by FINS).
+//  - 32-bit types need an explicit word order: high_word_first means D<dm_address> holds bits
+//    31..16; low_word_first means it holds bits 15..0. Never defaulted: take it from the PLC
+//    program's register map.
+//  - bool is one bit (0 = least significant .. 15) of the word D<dm_address>.
+//  - Without `scale`, integer types yield integers and float32 yields a double. With `scale`,
+//    the value is raw * scale as a double.
+
+enum class FinsDataType : std::uint8_t
+{
+    Bool,
+    UInt16,
+    Int16,
+    UInt32,
+    Int32,
+    Float32
+};
+
+enum class FinsWordOrder : std::uint8_t
+{
+    HighWordFirst,
+    LowWordFirst
+};
+
+// Number of DM words a value of `type` occupies.
+[[nodiscard]] constexpr std::uint32_t fins_width(FinsDataType type) noexcept
+{
+    switch (type) {
+    case FinsDataType::UInt32:
+    case FinsDataType::Int32:
+    case FinsDataType::Float32:
+        return 2;
+    case FinsDataType::Bool:
+    case FinsDataType::UInt16:
+    case FinsDataType::Int16:
+        return 1;
+    }
+    return 1;
+}
+
+struct FinsPointConfig
+{
+    std::string asset;
+    std::string tag;
+    std::string unit;
+    std::uint16_t dm_address{};
+    FinsDataType type{FinsDataType::UInt16};
+    // Present exactly for 32-bit types.
+    std::optional<FinsWordOrder> word_order;
+    // Present exactly for Bool (0..15).
+    std::optional<std::uint8_t> bit;
+    // Finite and non-zero when present; never present for Bool.
+    std::optional<double> scale;
+
+    friend bool operator==(const FinsPointConfig&, const FinsPointConfig&) = default;
+};
+
+// One FINS node address (not an IP address).
+struct FinsNodeAddress
+{
+    std::uint8_t network{0}; // 0 = local network, 1..127
+    std::uint8_t node{};     // 1..254
+    std::uint8_t unit{0};    // 0 = CPU unit
+
+    friend bool operator==(const FinsNodeAddress&, const FinsNodeAddress&) = default;
+};
+
+struct FinsDeviceConfig
+{
+    // Unique acquisition source ID (shared namespace with Modbus devices); kOpcUaSourceId is
+    // reserved.
+    std::string source_id;
+    std::string host;
+    std::uint16_t port{9600};
+    // 0 = ephemeral; otherwise unique among the FINS devices of one gateway.
+    std::uint16_t local_port{0};
+    FinsNodeAddress plc;     // destination of requests (DNA/DA1/DA2)
+    FinsNodeAddress gateway; // source of requests (SNA/SA1/SA2); must differ from plc
+    std::chrono::milliseconds poll_interval{1000};
+    // Per request; never longer than poll_interval. Defaults to min(1000 ms, poll_interval).
+    std::chrono::milliseconds timeout{1000};
+    // CJ2 defaults: 999 words per Memory Area Read, DM D0..D32767. Lower values allowed.
+    std::uint16_t max_words_per_read{999};
+    std::uint32_t dm_area_words{32'768};
+    // Unconfigured words one read block may bridge (0 = never read a word no point covers).
+    std::uint16_t max_gap_words{0};
+    // Immediate retries within a poll cycle (attempts including the first) and their pause.
+    std::uint8_t max_attempts{2};
+    std::chrono::milliseconds retry_delay{100};
+    // Nonzero FINS end codes an operator verified as transient (exact 16-bit codes). Default:
+    // none; every nonzero end code is a failed read either way.
+    std::vector<std::uint16_t> retryable_end_codes;
+    std::vector<FinsPointConfig> points;
+};
+
+// Optional "fins" section.
+struct FinsConfig
+{
+    std::vector<FinsDeviceConfig> devices;
+};
+
 // Source ID of the single OPC UA source configured by the "opcua" section.
 inline constexpr std::string_view kOpcUaSourceId = "opcua-main";
 
 // A validated configuration has at least one acquisition source: OPC UA (opcua + assets, always
-// together) and/or one or more Modbus TCP devices. (asset, tag) is unique across all sources.
+// together) and/or one or more Modbus TCP devices and/or one or more Omron FINS/UDP devices.
+// (asset, tag) is unique across all sources; source IDs are unique across Modbus and FINS.
 struct GatewayConfig
 {
     // Absent in Modbus-only deployments.
@@ -209,6 +317,7 @@ struct GatewayConfig
     // OPC UA nodes grouped by asset; non-empty exactly when opcua is present.
     std::vector<AssetConfig> assets;
     ModbusConfig modbus;
+    FinsConfig fins;
 };
 
 } // namespace ieg::config

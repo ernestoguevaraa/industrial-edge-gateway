@@ -242,7 +242,9 @@ Implemented: OPC UA → MQTT (v0.1.0, MVP 1), Modbus TCP acquisition (v0.2.0, MV
 [docs/MVP2_MODBUS_DESIGN.md](docs/MVP2_MODBUS_DESIGN.md)) and SQLite store-and-forward (v0.3.0,
 MVP 3, experimental pre-release; see
 [docs/MVP3_STORE_AND_FORWARD_DESIGN.md](docs/MVP3_STORE_AND_FORWARD_DESIGN.md)), see
-[CHANGELOG.md](CHANGELOG.md). Planned, not implemented: metrics and observability (MVP 4),
+[CHANGELOG.md](CHANGELOG.md). In progress (unreleased): read-only Omron FINS/UDP acquisition of
+DM words ([docs/MVP4_FINS_DESIGN.md](docs/MVP4_FINS_DESIGN.md),
+`configs/gateway.fins.example.yaml`). Planned, not implemented: metrics and observability (MVP 4),
 ISA-95 asset modeling, TLS/mTLS and Sparkplug B. See
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#8-planned-evolution-not-implemented).
 

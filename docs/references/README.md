@@ -16,7 +16,7 @@ This directory holds implementation-oriented notes and source indexes for techno
 
 | Technology | Reference | Project status |
 | --- | --- | --- |
-| Omron FINS/UDP | [omron-fins](omron-fins/README.md) | MVP 4 candidate; **not yet implemented** |
+| Omron FINS/UDP | [omron-fins](omron-fins/README.md) | MVP 4 in progress: read-only DM acquisition implemented and configurable (`fins:`), **not yet tested against a real PLC** ([design](../MVP4_FINS_DESIGN.md)) |
 | Modbus TCP | [modbus](modbus/README.md) | Implemented in MVP 2 |
 | OPC UA | [opcua](opcua/README.md) | Implemented in MVP 1 |
 | MQTT 5 | [mqtt](mqtt/README.md) | Publisher implemented in MVP 1 |
