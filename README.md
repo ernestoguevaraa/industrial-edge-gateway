@@ -267,11 +267,9 @@ See:
   decisions)
 - [docs/MVP3_PERFORMANCE.md](docs/MVP3_PERFORMANCE.md) (MVP 3 performance and capacity
   measurements, benchmarks)
-- [docs/DEV_ENVIRONMENT.md](docs/DEV_ENVIRONMENT.md) (building without root or GitHub access)
 - [docs/ISSUES.md](docs/ISSUES.md) (MVP 1 backlog and status)
 - [docs/adr/](docs/adr/) (architecture decision records)
 - [docs/references/](docs/references/README.md) (protocol specifications and verified implementation notes; FINS/UDP reference for planned MVP 4)
-- [scripts/alignerr-preflight.sh](scripts/alignerr-preflight.sh) (offline sandbox diagnostics; run with `bash scripts/alignerr-preflight.sh`, does not install packages)
 - [CHANGELOG.md](CHANGELOG.md)
 - [CONTRIBUTING.md](CONTRIBUTING.md)
 
