@@ -100,7 +100,6 @@ operation: [docs/RUNBOOK.md](docs/RUNBOOK.md) section 18; measurements:
   store, factory tests, batch-enqueue and quarantine tests, configuration tests, Mosquitto tests of
   `publish_encoded()`, and end-to-end tests across a broker outage (through a TCP proxy) and a
   gateway restart.
-- `docs/DEV_ENVIRONMENT.md`: a build and test environment without root or GitHub access.
 - Build prerequisite: `libsqlite3-dev` (SQLite >= 3.35, checked by CMake).
 - CI: AddressSanitizer + UndefinedBehaviorSanitizer + LeakSanitizer and ThreadSanitizer jobs over
   the complete test suite (`scripts/ci/sanitizer-tests.sh`, reproducible locally; TSan
