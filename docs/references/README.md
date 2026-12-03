@@ -17,9 +17,9 @@ This directory holds implementation-oriented notes and source indexes for techno
 | Technology | Reference | Project status |
 | --- | --- | --- |
 | Omron FINS/UDP | [omron-fins](omron-fins/README.md) | MVP 4 in progress: read-only DM acquisition implemented and configurable (`fins:`), **not yet tested against a real PLC** ([design](../MVP4_FINS_DESIGN.md)) |
+| Mitsubishi SLMP / MC Protocol | [mitsubishi-slmp](mitsubishi-slmp/README.md) | Vendor reference; no gateway implementation yet |
 | Modbus TCP | [modbus](modbus/README.md) | Implemented in MVP 2 |
 | OPC UA | [opcua](opcua/README.md) | Implemented in MVP 1 |
 | MQTT 5 | [mqtt](mqtt/README.md) | Publisher implemented in MVP 1 |
 | SQLite | [sqlite](sqlite/README.md) | Store-and-forward implemented in MVP 3 |
 
-Source links are useful for normal development. For an offline sandbox, provide a legally shareable reference packet or these original engineering notes; do not rely on live web access.
