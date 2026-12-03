@@ -6,7 +6,6 @@ gateway runtime and the YAML configuration (`fins:` section, protocol `fins_udp`
 module still builds and is tested on its own (standalone CMake project); configurations without a
 `fins` section behave exactly as before.
 Nothing here has been tested against a real Omron PLC. Current state, open work and handoff
-notes: [fins/HANDOFF.md](fins/HANDOFF.md).
 
 Protocol notes and their evidence levels: [references/omron-fins](references/omron-fins/README.md).
 Where a vendor manual (W342/W465) contradicts this document, the manual governs.
