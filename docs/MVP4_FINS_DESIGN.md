@@ -168,8 +168,7 @@ libraries are built with the project warnings, and the seven harness-based FINS 
 (`fins_frame_tests`, `fins_udp_client_tests`, `fins_decoder_tests`, `fins_retry_policy_tests`,
 `fins_read_plan_tests`, `fins_source_tests`, `fins_dependency_guard`) are ordinary CTest tests
 of the full suite (label `fins`). Since step 4, `gateway_runtime` links `gateway_fins_source`
-(PRIVATE) and `gateway_tests` links it for the GoogleTest-based FINS tests; the existing files
-changed in step 4 are listed in [fins/HANDOFF.md](fins/HANDOFF.md).
+(PRIVATE) and `gateway_tests` links it for the GoogleTest-based FINS tests; the integration uses the existing runtime and test targets.
 
 The FINS tests use a tiny local harness (`gateway/tests/fins/fins_test_harness.hpp`) instead of
 GoogleTest, because GoogleTest comes from github.com through FetchContent.
@@ -243,10 +242,10 @@ GoogleTest, because GoogleTest comes from github.com through FetchContent.
   `ieg/domain/telemetry.hpp`, `ieg/domain/data_quality.hpp`, `common/backoff.hpp`), which are
   scanned too.
 
-**Test harness and GoogleTest.** The local harness exists only because GoogleTest cannot be
-fetched in the restricted sandbox. The module is integrated (step 4), so the seven harness-based
-tests can now move to GoogleTest (pending; keep the standalone build able to run them, or accept
-that the standalone build then needs GoogleTest). The macros were kept one-to-one with GoogleTest
+**Test harness and GoogleTest.** The FINS module includes a dependency-free local test harness
+so its codec, client and source tests can run independently of the full gateway build.
+The seven harness-based tests can also be moved to GoogleTest if desired, while maintaining
+standalone coverage. The macros were kept one-to-one with GoogleTest
 so the move is mechanical: `FINS_TEST(S, N)` → `TEST(S, N)`, `CHECK(c)` → `EXPECT_TRUE(c)`,
 `CHECK_EQ`/`CHECK_SAME` → `EXPECT_EQ`, `REQUIRE(c)` → `ASSERT_TRUE(c)`, drop `FINS_TEST_MAIN()`
 (link `GTest::gtest_main`) and the `fins_test_harness.hpp` include. The fakes
@@ -447,71 +446,29 @@ a `StartupError` (defence in depth).
 the Modbus source's public header for no functional gain; left as a refactoring option), a
 Compose demo and a FINS simulator (step 5).
 
-## 13. Validation record
+## 13. Verification and remaining work
 
-Environment restrictions: [docs/fins/](fins/README.md) holds the unmodified output of
-`scripts/alignerr-preflight.sh` before and after the dev environment was set up, and the output of
-the latest `scripts/fins/standalone-check.sh --offline --sanitizers` run.
+The FINS/UDP codec, client, DM decoders, acquisition source, YAML loader and runtime integration
+are covered by standalone CTest and gateway GoogleTest suites. The standalone module has seven
+CTest targets and the gateway includes additional FINS integration coverage.
 
-### Step 4 (integration: the complete project, as agreed)
+To check the implementation in a normal development environment:
 
-| Check | Result |
-| --- | --- |
-| Full gateway, GCC 13 Debug, `-DGATEWAY_WARNINGS_AS_ERRORS=ON`, DEV_ENVIRONMENT.md substitute dependencies | builds; **CTest 591/591 pass** (545 pre-existing + 7 FINS standalone-harness tests + 39 new GoogleTest cases), 0 skipped/not run; integration tests with Mosquitto and the OPC UA simulator included (run twice, the second time on the final code) |
-| Mutation check: 12 injected bugs in the loader (plc = gateway, duplicate `local_port`, DM range off by one, bool without bit, end code 0, FINS not counted as a source, default timeout not capped), the mapping (word order swapped, end codes dropped, bit dropped), the item table (wrong protocol) and the runtime factory (no FINS sources) | 12/12 detected (the timeout refactor also by the pre-existing Modbus test) |
-| clang-format-18 over every C++ file of the repository | 0 findings |
-| Whole-project CMake clang-tidy build (Clang 18, `-DGATEWAY_ENABLE_CLANG_TIDY=ON`, `-Werror`) | 0 findings (three findings in the new tests fixed: const, cognitive complexity, nested conditional) |
-| `standalone-check.sh --offline --sanitizers` (FINS module alone, no network) | pass: 7/7 CTest, direct `-std=c++20 -Wall -Wextra -Wpedantic -Werror` build, ASan+UBSan, TSan, no FetchContent |
-| Manual smoke test (not a committed test): the real `gateway` executable with `configs/gateway.fins.example.yaml` pointed at a throwaway Python FINS responder and the dev-environment Mosquitto | `source_started ... protocol=fins_udp`, `component=fins_udp ... state=Connected`, 24 points delivered (6 items × 4 cycles), `no_value=0`, clean shutdown on SIGINT |
+```bash
+scripts/fins/standalone-check.sh --sanitizers
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DGATEWAY_WARNINGS_AS_ERRORS=ON
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
+```
 
-### Step 3 (FINS components only, as agreed; the full gateway suite waits for step 4)
+Consult the current GitHub Actions runs for authoritative build, sanitizer and formatting
+results against the pinned dependencies. The local validation environment and dependency
+versions can differ from CI.
 
-| Check | Result |
-| --- | --- |
-| `standalone-check.sh --offline --sanitizers` (network namespace with only `lo`) | pass: direct `g++ -std=c++20 -Wall -Wextra -Wpedantic -Werror` 18 + 19 + 12 + 14 + 6 + 16 cases; CMake standalone 7/7 CTest; no FetchContent; only C/C++ runtime linked; ASan+UBSan 7/7; TSan 7/7 (no reports) |
-| Clang 18 standalone build (project warnings, `-Werror`) + CTest | pass 7/7 |
-| Main build, FINS targets only (GCC, `-DGATEWAY_WARNINGS_AS_ERRORS=ON`) + `ctest -L fins` | pass 7/7 |
-| Mutation check: 12 injected bugs in the read planner and the source (gap and limit off by one, no sorting, missing native end code, end code aborting the cycle, remaining blocks not marked Bad, socket not closed, repeated statuses, no failed cycles, poll grid drift, timeout > poll accepted, retry pause ignored) | 12/12 detected |
-| Repeated runs: `fins_source_tests` + `fins_udp_client_tests` 15×, `fins_source_tests` + `fins_retry_policy_tests` 10× with busy CPUs | 0 failures |
-| clang-format-18, clang-tidy-18 (repo configuration, warnings as errors) on every FINS file | 0 findings (two test-helper findings fixed) |
+Remaining engineering work:
 
-### Step 2 (FINS components only, as agreed)
-
-| Check | Result |
-| --- | --- |
-| `standalone-check.sh --offline --sanitizers` (network namespace with only `lo`) | pass: direct `g++ -std=c++20 -Wall -Wextra -Wpedantic -Werror` 18 + 19 + 12 + 14 cases; CMake standalone 5/5 CTest; no FetchContent; only C/C++ runtime linked; ASan+UBSan 5/5; TSan 5/5 |
-| Main build, FINS targets only (`--target`, GCC, `-DGATEWAY_WARNINGS_AS_ERRORS=ON`) + `ctest -L fins` | pass 5/5 |
-| Mutation check: 16 injected bugs in the decoder and retry policy (word order, sign, bit index, NaN, scaled overflow, option checks, block bounds, timeout retry, attempt bound, default end-code retry, rule matching success, backoff floor/threshold, missing pause) | 16/16 detected |
-| clang-format-18, clang-tidy-18 (repo configuration, warnings as errors) on every FINS file | 0 findings |
-| Dependency guard negative check (`ieg/domain/telemetry_json.hpp`, which pulls in nlohmann_json) | rejected |
-
-### Step 1
-
-| Check | Result |
-| --- | --- |
-| Standalone CMake build + CTest in a network namespace with only `lo` | pass; no `_deps`, no `FETCHCONTENT` cache entries |
-| Project warning set + `-Werror`, GCC 13.3 and Clang 18.1 (standalone) | pass |
-| ASan + UBSan, TSan (standalone) | pass |
-| Mutation check: 12 injected bugs in codec and client | 12/12 detected |
-| Repeated runs of `fins_udp_client_tests` (40×, and 10× with all CPUs busy) | 0 failures |
-| clang-format-18 over every C++ file of the repository; LF line endings | 0 findings |
-| Whole-project CMake clang-tidy build (`-DGATEWAY_ENABLE_CLANG_TIDY=ON`, Clang 18, `-Werror`) | 0 findings |
-| Full gateway, GCC Debug, `-Werror`, DEV_ENVIRONMENT.md substitute dependencies | CTest 548/548 (545 existing + 3 FINS at the time), 0 skipped |
-
-The full-gateway results use the substitute dependency versions of
-[DEV_ENVIRONMENT.md](DEV_ENVIRONMENT.md) (e.g. open62541 1.4.18 instead of 1.4.21, paho 1.3.13
-instead of 1.3.16): strong evidence, **not** proof, that CI is green. The CMake developer warning
-`CMP0048` printed at configure time comes from that substitute paho source and also appears
-without any FINS change.
-
-### To verify in the full development environment / CI
-
-- [ ] CI matrix (GCC/Clang × Debug/Release) with the pinned FetchContent versions, `fins`
-      label included (locally: GCC Debug full suite 591/591 with the substitute versions).
-- [ ] CI clang-tidy and sanitizer jobs over the full suite with the pinned versions.
-- [ ] Move the seven harness-based FINS tests to GoogleTest (§7); the module is integrated, so
-      this is unblocked.
-- [ ] Optional refactoring: one source clock interface for `ModbusTcpSource` and
-      `OmronFinsSource` (`IFinsSourceClock` duplicates `modbus::ISourceClock`, §12).
-- [ ] Step 5 (Python FINS simulator, Compose demo, process-level integration test): not implemented.
-- [ ] §8 open items against the vendor manuals and a real CJ2H/CJ2M on an authorized network.
+- Standalone Python FINS/UDP simulator and reproducible process-level end-to-end demonstration.
+- Optional migration of the seven standalone-harness tests to GoogleTest.
+- Hardware validation of routing, node assignment, read limits, register mappings and 32-bit
+  word order against authorized CJ2H/CJ2M equipment.
+- Documentation and release verification before declaring production readiness.
