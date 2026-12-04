@@ -5,6 +5,7 @@
 #include "ieg/persistence/message_store.hpp"
 #include "ieg/runtime/gateway_runtime.hpp"
 #include "runtime/fins_source_factory.hpp"
+#include "runtime/slmp_source_factory.hpp"
 #include "runtime/telemetry_mapping.hpp"
 
 #include <spdlog/spdlog.h>
@@ -45,6 +46,11 @@ SourceList make_sources(const config::GatewayConfig& config)
         // FinsUdpClient is created, used and destroyed on the source's own worker thread; no
         // datagram is sent before start().
         sources.push_back(detail::make_fins_source(device));
+    }
+    for (const auto& device : config.slmp.devices) {
+        // SlmpTcpClient is created, used and destroyed on the source's own worker thread; it does
+        // not connect before start().
+        sources.push_back(detail::make_slmp_source(device));
     }
     return sources;
 }

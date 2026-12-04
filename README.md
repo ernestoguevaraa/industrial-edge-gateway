@@ -201,6 +201,25 @@ docker compose -f compose.persistence.yaml down        # add -v to delete the ba
 
 See [docs/RUNBOOK.md](docs/RUNBOOK.md#18-mvp-3-store-and-forward-sqlite-persistence).
 
+### MVP 5 Mitsubishi SLMP demo (in progress)
+
+`compose.slmp.yaml` runs a deterministic SLMP PLC simulator (3E binary frames over TCP,
+[slmp-simulator/](slmp-simulator/README.md)) and the gateway with
+[configs/gateway.slmp.example.yaml](configs/gateway.slmp.example.yaml): nine D-register points
+under `industrial/site01/line02/filler01/`, published with `"protocol": "slmp_tcp"`. It uses the
+same MQTT host port as the other demos, so stop them first.
+
+```bash
+docker compose -f compose.slmp.yaml up --build -d --wait
+docker compose -f compose.slmp.yaml exec mosquitto mosquitto_sub -t 'industrial/#' -v
+docker compose -f compose.slmp.yaml down
+```
+
+Without Docker, `scripts/slmp/integration-test.sh build` runs the SLMP tests and the real gateway
+against the simulator and a local Mosquitto, and ends with `PASS: SLMP integration test`. See
+[docs/RUNBOOK.md](docs/RUNBOOK.md#19-mvp-5-mitsubishi-slmp-demo) and
+[docs/MVP5_SLMP_DESIGN.md](docs/MVP5_SLMP_DESIGN.md). Read-only, not tested against a real PLC.
+
 > The demos are development environments, **not production security configurations**:
 > anonymous MQTT without TLS, OPC UA with security mode None, and Modbus TCP, which is plaintext
 > and unauthenticated by design. Host ports are bound to 127.0.0.1 only.
@@ -232,6 +251,15 @@ GitHub Actions builds with GCC and Clang (Debug and Release, warnings as errors)
   broker outage stored in the SQLite volume, a gateway recreation during the outage, and a
   replay of every stored message with identical topic and payload, in FIFO order;
 - the Modbus simulator's own tests;
+- SLMP end-to-end tests of the gateway executable against the standard-library SLMP PLC simulator
+  ([slmp-simulator/](slmp-simulator/README.md)) and a real Mosquitto broker, as independent
+  processes (`SlmpGatewayEndToEnd.*`: every D register type, end codes, a PLC power cycle, a PLC
+  idle timeout, a hung PLC), and the SLMP simulator's own tests (job `slmp-simulator`);
+- the SLMP module on its own, without any third-party package, also under ASan+UBSan and TSan
+  (`scripts/slmp/standalone-check.sh`, job `slmp-standalone`);
+- the final SLMP integration test (`scripts/slmp/integration-test.sh`, job `slmp-integration`)
+  and the MVP 5 SLMP Compose smoke test (`scripts/compose-slmp-smoke-test.sh`, job
+  `compose-demo-slmp`), each ending with a `PASS:` line;
 - the complete test suite under AddressSanitizer + UndefinedBehaviorSanitizer + LeakSanitizer
   and under ThreadSanitizer (`scripts/ci/sanitizer-tests.sh`, third-party-only suppressions);
 - clang-tidy (warnings are errors), clang-format and the simulator's own tests.
@@ -244,7 +272,9 @@ MVP 3, experimental pre-release; see
 [docs/MVP3_STORE_AND_FORWARD_DESIGN.md](docs/MVP3_STORE_AND_FORWARD_DESIGN.md)), see
 [CHANGELOG.md](CHANGELOG.md). In progress (unreleased): read-only Omron FINS/UDP acquisition of
 DM words ([docs/MVP4_FINS_DESIGN.md](docs/MVP4_FINS_DESIGN.md),
-`configs/gateway.fins.example.yaml`). Planned, not implemented: metrics and observability (MVP 4),
+`configs/gateway.fins.example.yaml`) and read-only Mitsubishi SLMP (3E binary over TCP)
+acquisition of D registers ([docs/MVP5_SLMP_DESIGN.md](docs/MVP5_SLMP_DESIGN.md),
+`configs/gateway.slmp.example.yaml`). Planned, not implemented: metrics and observability (MVP 4),
 ISA-95 asset modeling, TLS/mTLS and Sparkplug B. See
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#8-planned-evolution-not-implemented).
 
@@ -269,7 +299,7 @@ See:
   measurements, benchmarks)
 - [docs/ISSUES.md](docs/ISSUES.md) (MVP 1 backlog and status)
 - [docs/adr/](docs/adr/) (architecture decision records)
-- [docs/references/](docs/references/README.md) (protocol specifications and verified implementation notes; FINS/UDP reference for planned MVP 4)
+- [docs/references/](docs/references/README.md) (protocol specifications and verified implementation notes; FINS/UDP and SLMP references)
 - [CHANGELOG.md](CHANGELOG.md)
 - [CONTRIBUTING.md](CONTRIBUTING.md)
 

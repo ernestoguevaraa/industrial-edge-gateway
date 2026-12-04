@@ -457,6 +457,49 @@ points never have a source timestamp.
 
 Stopping the gateway can take up to one FINS request timeout (`timeout_ms`) per device.
 
+### Mitsubishi SLMP device not delivering data
+
+An SLMP device (`slmp.devices`, see `configs/gateway.slmp.example.yaml` and
+`docs/MVP5_SLMP_DESIGN.md`) is a source of its own, polled over one TCP connection that is kept
+open. `Connecting` is logged before every (re)connect, `Connected` only when the PLC actually
+answered a read (not merely when TCP connected), `Disconnected` when a connect failed or a poll
+cycle ended because of the connection, e.g.
+
+```text
+info    [runtime] event=source_started source_id=line2-fx5u protocol=slmp_tcp target=slmp-simulator:5000 items=9
+warning [runtime] event=connection_state component=slmp_tcp source_id=line2-fx5u target=slmp-simulator:5000 state=Disconnected detail="connect_failed: connect(slmp-simulator:5000): Connection refused" transitions=1
+```
+
+Only SLMP 3E binary Device Read (`0401`, subcommand `0000`) of D registers (device code `0xA8`) is
+ever sent. Typical causes:
+
+- `connect_failed` (refused or timed out): wrong host/port, no SLMP/MC protocol TCP connection
+  opened for the port in the PLC's Ethernet settings, the PLC's connection limit reached, or a
+  firewall.
+- `timeout`, or `malformed_response` with `bad_subheader`: the port speaks another protocol, or
+  its communication data code is set to ASCII instead of binary. With `route_mismatch`, the
+  routing of the answers differs from `route` (network, station, module I/O, multidrop).
+- `connection_closed`: the PLC closed the connection during a request. A connection the PLC
+  closed while idle (its alive-check / idle timeout) is reopened and the read repeated at once:
+  it shows as `Connecting` with `detail="reconnecting after connection_closed: PLC closed the
+  connection while idle"` followed by `Connected`, and costs no data.
+
+After any connection failure the cycle ends and the connection is reopened at the next poll.
+After 3 consecutive cycles without any successful read (including failed connects) the polling
+interval backs off (1 s doubling up to 60 s, with jitter) until the PLC answers again. Points that
+could not be read are not published; they appear in `event=no_value_updates` with `diagnostic`
+`connect_failed`, `timeout`, `connection_closed`, `send_failed`, `receive_failed`,
+`malformed_response`, `slmp_end_code_0xNNNN` or `decode_<reason>`. For a PLC-reported failure
+`last_status` is the raw 16-bit SLMP end code (e.g. `0x0000C051`) and the connection stays open:
+look the code up in the SLMP reference manual (SH-080956ENG) or the manual of the installed
+CPU/Ethernet module; the gateway deliberately does not interpret it, and every nonzero end code
+is a failed read. A point outside `D0..D(d_area_words-1)` is rejected at startup; the default
+range is D0..D7999, so set `d_area_words` to the PLC's D range to poll higher registers. SLMP
+points never have a source timestamp.
+
+Stopping the gateway can take up to one SLMP request timeout (`timeout_ms`) plus one connect
+timeout (`connect_timeout_ms`) per device.
+
 ## 14. Shutdown
 
 Stop and remove the demo (containers and network):
@@ -845,3 +888,86 @@ replayed messages.
   messages are refused until it drains.
 - `enabled: false` leaves the file untouched; its backlog is published when persistence is
   enabled again with the same `path`.
+
+## 19. MVP 5 Mitsubishi SLMP Demo
+
+`compose.slmp.yaml` runs the deterministic SLMP PLC simulator (`slmp-simulator/`, SLMP 3E binary
+frames over TCP), Mosquitto (reused from `compose.yaml`) and the gateway with
+`configs/gateway.slmp.example.yaml`. The gateway only sends Device Read (`0401`/`0000`) requests
+for D registers. Run one demo at a time (same MQTT host port).
+
+> Demo only, not a production security configuration: anonymous MQTT without TLS, and SLMP,
+> which is plaintext and unauthenticated by design. The simulator does not establish
+> compatibility with a real MELSEC PLC (docs/MVP5_SLMP_DESIGN.md §8, §14).
+
+```bash
+docker compose -f compose.slmp.yaml up --build -d --wait
+docker compose -f compose.slmp.yaml ps                 # slmp-simulator and mosquitto: healthy
+docker compose -f compose.slmp.yaml exec mosquitto mosquitto_sub -t 'industrial/#' -v
+docker compose -f compose.slmp.yaml logs -f edge-gateway slmp-simulator
+```
+
+| Service | Image | Host port | Purpose |
+|---|---|---|---|
+| `slmp-simulator` | `ieg/slmp-simulator:mvp5` (built from `slmp-simulator/`) | `127.0.0.1:5000` | SLMP PLC, own station, D0..D7999; health check = a real Device Read of D0 |
+| `mosquitto` | `eclipse-mosquitto:2.0.22` | `127.0.0.1:1883` | MQTT broker |
+| `edge-gateway` | `ieg/edge-gateway:mvp5` (same Dockerfile and sources as the other demos) | none | gateway with the SLMP configuration |
+
+Expected topics, all under `industrial/site01/line02/filler01/`: `state`, `temperature`,
+`bottle_count`, `fill_volume`, `running`, `alarm`, `line_speed_delta`, `nozzle_pressure` and
+`heartbeat`. The values are documented in `slmp-simulator/README.md`:
+- `temperature` is -12.5 (int16 -125 with scale 0.1);
+- `bottle_count` is a uint32 in low-word-first order, above 65535;
+- `line_speed_delta` is -3500 (an int32 in high-word-first order);
+- `nozzle_pressure` is 2.5 (a float32 in high-word-first order);
+- `running` and `alarm` are bits 0 and 15 of D200.
+
+Every payload has `"protocol": "slmp_tcp"` and `"source_timestamp": null`. The filler runs for
+50 s and stops for 10 s in a loop.
+
+Expected gateway lines after startup:
+
+```text
+info [runtime] event=started sources=1 mqtt_broker=mosquitto:1883 items=9 queue_capacity_points=10000 drain_timeout_ms=3000
+info [runtime] event=source_started source_id=line2-fx5u protocol=slmp_tcp target=slmp-simulator:5000 items=9
+info [runtime] event=connection_state component=slmp_tcp source_id=line2-fx5u target=slmp-simulator:5000 state=Connected detail="" transitions=1
+info [runtime] event=connection_state component=mqtt target=mosquitto:1883 state=Connected detail="" transitions=1
+```
+
+Failure test:
+
+```bash
+docker compose -f compose.slmp.yaml restart slmp-simulator
+```
+
+The gateway logs `component=slmp_tcp ... state=Disconnected` (connection closed or refused), then
+`state=Connected` once the simulator answers again. Topics resume without restarting the gateway.
+More failure modes and their log lines are in section 13, "Mitsubishi SLMP device not delivering
+data".
+
+Tests:
+
+```bash
+scripts/compose-slmp-smoke-test.sh          # Docker (CI job compose-demo-slmp)
+scripts/slmp/integration-test.sh build      # no Docker: needs a build with tests, mosquitto,
+                                            # mosquitto-clients and Python >= 3.12 with pytest
+                                            # (CI job slmp-integration)
+scripts/slmp/standalone-check.sh            # the SLMP module alone, no third-party packages
+```
+
+The Compose smoke test runs as project `ieg-smoke-slmp` with random loopback ports. It checks the
+image health checks and non-root users, the exact set of 9 topics and every payload
+(`scripts/slmp/telemetry_validator.py`), a simulator restart (clean SIGTERM stop, fresh valid
+data from the same gateway process, healthy again) and a SIGTERM shutdown with exit code 0.
+
+The integration test runs in four stages:
+1. prerequisites;
+2. CTest for every SLMP test, with the process-level tests not skippable;
+3. the simulator's pytest suite;
+4. a black-box run of the gateway executable with the example configuration (endpoints rewritten
+   to loopback) against the simulator and a local Mosquitto.
+
+Both scripts end with `PASS: ...`, or they exit non-zero after `FAIL: ...` and diagnostics.
+
+Stop: `docker compose -f compose.slmp.yaml down`.
+

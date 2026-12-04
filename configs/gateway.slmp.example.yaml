@@ -1,0 +1,131 @@
+# Mitsubishi SLMP configuration (MVP 5 demo, compose.slmp.yaml; docs/MVP5_SLMP_DESIGN.md).
+#
+# The gateway polls the D registers of one PLC over one TCP connection and publishes them through
+# the MQTT pipeline with "protocol": "slmp_tcp" and no source timestamp. In the demo the PLC is
+# the deterministic SLMP simulator (slmp-simulator/README.md documents the register map and the
+# values these points read).
+#
+# Read-only: the gateway only sends SLMP 3E binary Device Read requests (command 0401, subcommand
+# 0000) for D registers (device code 0xA8) over TCP. It never writes PLC devices, changes the
+# operating mode or sends any other SLMP/MC protocol command. No external SLMP library is used.
+#
+# DEMO ONLY. Host slmp-simulator and port 5000 are the Compose simulator, and the routing and the
+# D register map are the simulator's. For a real PLC take them from its Ethernet/open settings (an
+# SLMP/MC protocol TCP connection in binary code) and its program's register map, and confirm the
+# polling rate with the plant before connecting to production equipment. SLMP has no
+# authentication or encryption; use an authorized, segmented OT network only. MQTT here is
+# anonymous without TLS (demo broker).
+#
+# SLMP conventions:
+#  - port is REQUIRED: SLMP has no standard port; it is the TCP port opened for SLMP/MC protocol
+#    in the PLC's Ethernet settings.
+#  - route is the SLMP "request destination"; the defaults (network 0, station 0xFF, module I/O
+#    0x03FF, multidrop 0) address the CPU of the station the gateway connects to. Responses must
+#    echo it exactly. Decimal or 0x-prefixed hex.
+#  - d_address is the D register number in DECIMAL: D100 is d_address: 100.
+#  - d_area_words bounds the readable D range (default 8000 = D0..D7999, the conservative
+#    default); set it to the PLC's parameterized D range to poll higher registers.
+#  - Bytes inside each D word are little-endian (fixed by SLMP binary code).
+#  - 32-bit types (uint32, int32, float32) use d_address and d_address+1 and require word_order
+#    (never defaulted; take it from the register map):
+#      high_word_first  D[d_address] = bits 31..16
+#      low_word_first   D[d_address] = bits 15..0  (what MELSEC 32-bit instructions store)
+#  - bool is one bit of a D word: bit 0 (least significant) .. 15.
+#  - Without scale, integer types stay integers and float32 is a double; with scale the
+#    published value is raw * scale (a double).
+#  - A failed read (timeout, SLMP end code, connection loss) is published as nothing: the gateway
+#    counts it per item with its diagnostic (e.g. slmp_end_code_0xC051); it never repeats an old
+#    value.
+#  - The TCP connection is kept open across polls. If the PLC closed it while idle, the gateway
+#    reconnects and repeats the read at once; after any other connection failure it reconnects at
+#    the next poll, backing off after repeated failures.
+
+mqtt:
+  host: "mosquitto"
+  port: 1883
+  qos: 1
+  topic_prefix: "industrial"
+  client_id: "ieg-gateway-slmp-01"
+
+slmp:
+  devices:
+    - source_id: "line2-fx5u"       # unique among modbus, fins and slmp devices; "opcua-main" is
+                                    # reserved
+      host: "slmp-simulator"        # PLC IP address or host name (IPv4); here the Compose service
+      port: 5000                    # REQUIRED: the PLC's SLMP/MC protocol TCP port (no default);
+                                    # 5000 is the simulator's port
+      route:                        # optional, defaults shown
+        network: 0x00
+        station: 0xFF
+        module_io: 0x03FF
+        multidrop: 0x00
+      monitoring_timer_ms: 1000     # optional, default 1000; a multiple of 250 (sent in 250 ms
+                                    # units), 250..16383750
+      poll_interval_ms: 1000        # optional, default 1000 (100..3600000)
+      timeout_ms: 500               # optional, default min(1000, poll_interval_ms) (10..60000)
+      connect_timeout_ms: 1000      # optional, default 1000 (10..60000)
+      max_words_per_read: 960       # optional, default 960 (upper bound), 1..960
+      d_area_words: 8000            # optional, default 8000 = D0..D7999, 1..16777216
+      max_gap_words: 0              # optional, default 0: never read a word no point covers
+      retry:                        # optional
+        max_attempts: 2             # default 2; only listed end codes are repeated, 1..5
+        retry_delay_ms: 100         # default 100, 0..5000
+        retryable_end_codes: []     # default none; exact codes such as "0xC059", only after
+                                    # checking the PLC/module manual for the installed device
+      points:
+        # One read D100..D105 (contiguous words).
+        - asset: "site01.line02.filler01"
+          tag: "state"
+          unit: ""
+          d_address: 100            # D100
+          type: uint16
+        - asset: "site01.line02.filler01"
+          tag: "temperature"
+          unit: "degC"
+          d_address: 101            # D101, raw -400..1500 -> -40.0..150.0 degC
+          type: int16
+          scale: 0.1
+        - asset: "site01.line02.filler01"
+          tag: "bottle_count"
+          unit: "units"
+          d_address: 102            # D102..D103
+          type: uint32
+          word_order: low_word_first
+        - asset: "site01.line02.filler01"
+          tag: "fill_volume"
+          unit: "ml"
+          d_address: 104            # D104..D105
+          type: float32
+          word_order: low_word_first
+        # A second read: D200, two flags in one word.
+        - asset: "site01.line02.filler01"
+          tag: "running"
+          unit: ""
+          d_address: 200
+          type: bool
+          bit: 0
+        - asset: "site01.line02.filler01"
+          tag: "alarm"
+          unit: ""
+          d_address: 200
+          type: bool
+          bit: 15
+        # A third read: D300..D303, 32-bit values stored high word first.
+        - asset: "site01.line02.filler01"
+          tag: "line_speed_delta"
+          unit: "1/min"
+          d_address: 300            # D300..D301
+          type: int32
+          word_order: high_word_first
+        - asset: "site01.line02.filler01"
+          tag: "nozzle_pressure"
+          unit: "bar"
+          d_address: 302            # D302..D303
+          type: float32
+          word_order: high_word_first
+        # A fourth read: D400, a counter the PLC program increments.
+        - asset: "site01.line02.filler01"
+          tag: "heartbeat"
+          unit: ""
+          d_address: 400
+          type: uint16

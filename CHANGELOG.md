@@ -1,5 +1,89 @@
 # Changelog
 
+## Unreleased — MVP 5 (in progress): Mitsubishi SLMP (3E binary, TCP), read-only
+
+Design, status and validation: [docs/MVP5_SLMP_DESIGN.md](docs/MVP5_SLMP_DESIGN.md).
+
+### Added
+
+- Step 1: read-only Mitsubishi SLMP client library, no external SLMP library and no third-party
+  dependency. `gateway_slmp_protocol`: 3E binary Device Read (`0401`, subcommand `0000`) request
+  for D words (device code `0xA8`), which is the only command that can be encoded. Also request
+  validation (count, at most 960 words per read, configurable D area with a default of 8000 words,
+  24-bit head device) and response classification (subheader `D0 00`, routing echo, data-length
+  bounds, raw end code with decoded error information, exact success length). `gateway_slmp_tcp`:
+  `SlmpTcpClient` over one POSIX TCP connection, with a bounded connect timeout and a per-request
+  deadline. It reassembles responses across segments and never reads past the announced frame.
+  It checks that the connection is idle before each request and closes the connection on any
+  timeout, framing violation or OS error, so the stream never goes out of step. Standalone
+  build (`standalone/slmp`, `scripts/slmp/standalone-check.sh`) and CTest label `slmp`. Not yet
+  wired into the runtime or the YAML configuration.
+- Step 2: D-register value decoders (`ieg/slmp/register_decoder.hpp`): `bool` (one bit of a D
+  word), `uint16`, `int16`, `uint32`, `int32`, `float32`, with a required explicit word order
+  and an optional scale. They use the Modbus and FINS value conventions and 24-bit D addresses,
+  reject NaN/infinity, and validate point options and the D range at configuration time.
+  Retry/reconnect/backoff policy (`ieg/slmp/retry_policy.hpp`):
+  - a stale connection found before a request was sent (`SlmpError::request_sent`, new) is
+    reopened and the read repeated once;
+  - timeouts and other connection failures end the cycle and reconnect at the next one;
+  - only operator-listed end codes are repeated;
+  - consecutive failed cycles, including failed connects, back off (1 s doubling to 60 s,
+    jittered, never faster than the poll interval).
+
+  `MitsubishiSlmpSource` (`ieg/slmp/mitsubishi_slmp_source.hpp`, target `gateway_slmp_source`)
+  is an `IAcquisitionSource` for one PLC. It groups points into Device Read blocks, polls them on
+  a fixed grid over one kept-open TCP connection, and reports Good values or Bad updates without
+  a value (`native_status` = raw end code). It reports Connecting/Connected/Disconnected
+  transitions, where Connected means the PLC answered. Reconnection stays under the source's
+  control.
+- Step 3: **`slmp:` configuration section and runtime integration.**
+  - Each `slmp.devices` entry becomes one `MitsubishiSlmpSource`. Device keys: `source_id`,
+    `host`, a **required** `port`, `route` (network/station/module I/O/multidrop, decimal or
+    hex), `monitoring_timer_ms` (a multiple of 250, default 1000), poll, request and connect
+    timing, D limits (`max_words_per_read` ≤ 960, `d_area_words` default 8000 = D0..D7999),
+    `max_gap_words` and `retry`.
+  - Point keys: `d_address`, `type`, `word_order`, `bit`, `scale`.
+  - Configurations may combine OPC UA, Modbus TCP, FINS and SLMP in any way.
+  - Published points carry `"protocol": "slmp_tcp"` and no source timestamp. Failed reads are
+    counted per item with the raw end code and diagnostic (e.g. `slmp_end_code_0xC051`).
+  - The loader's end-code list, point option rules and poll timing are now shared with the
+    `fins` section; FINS behavior and messages are unchanged.
+  - New example `configs/gateway.slmp.example.yaml` and a RUNBOOK section "Mitsubishi SLMP
+    device not delivering data".
+- Step 4: **SLMP PLC simulator and process-level end-to-end tests.**
+  - `slmp-simulator/`: a deterministic SLMP 3E binary TCP server (Python standard library,
+    asyncio) with its own codec, a bottle-filler D-register map covering every type and both word
+    orders (mirrored by the example configuration), end codes with error information, and a
+    configurable D range, route, idle timeout and response delay. It comes with a health check, a
+    Dockerfile, 49 pytest tests and a CI job `slmp-simulator`.
+  - `SlmpGatewayEndToEnd.*` (7 cases): the real gateway executable, a real Mosquitto broker and
+    the simulator as independent processes. The cases cover all D register types and metadata
+    over one TCP connection, values over time, end code `0xC056` counted and not published, the
+    gateway starting before the PLC, a PLC power cycle, a PLC idle timeout shorter than the poll
+    interval (no data lost), a hung PLC, and configuration errors (exit code 2).
+  - The gateway-process test helpers moved to `gateway/tests/integration/gateway_process.hpp`,
+    shared by both end-to-end suites.
+- Step 5: **delivery audit.**
+  - New CI jobs:
+    - `slmp-standalone` (module without third-party packages, ASan+UBSan, TSan);
+    - `slmp-integration` (final integration script);
+    - `compose-demo-slmp` (Compose smoke test);
+    - plus the `slmp-simulator` job from step 4.
+  - `scripts/slmp/integration-test.sh`: CTest for every SLMP test (end to end not skippable),
+    the simulator's pytest suite, and a black-box run of the gateway executable with the shipped
+    example configuration against the simulator and Mosquitto, including the container health
+    check command, a PLC restart and a SIGTERM shutdown. It ends with
+    `PASS: SLMP integration test` or `FAIL: <reason>`.
+  - `compose.slmp.yaml` and `scripts/compose-slmp-smoke-test.sh`, which checks health checks,
+    non-root users, the 9 topics and a restart, and ends with
+    `PASS: MVP 5 SLMP Compose demo smoke test`.
+  - `scripts/slmp/telemetry_validator.py` is shared by both scripts.
+  - `configs/gateway.slmp.example.yaml` is now the Compose demo configuration (`slmp-simulator`,
+    `mosquitto`).
+  - Dependency, Docker/health and documentation review, test inventory and missing tests in
+    docs/MVP5_SLMP_DESIGN.md §14; README and RUNBOOK (section 19) demo sections;
+    THIRD_PARTY_NOTICES states that SLMP adds no third-party component.
+
 ## Unreleased — MVP 4 (in progress): Omron FINS/UDP, read-only
 
 Design, status and validation: [docs/MVP4_FINS_DESIGN.md](docs/MVP4_FINS_DESIGN.md).

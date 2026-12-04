@@ -3,6 +3,7 @@
 // IEG_SIMULATOR_PYTHON and IEG_MOSQUITTO are set.
 
 #include "integration/child_process.hpp"
+#include "integration/gateway_process.hpp"
 #include "integration/mosquitto_process.hpp"
 #include "integration/mqtt_test_subscriber.hpp"
 #include "integration/simulator_process.hpp"
@@ -222,18 +223,6 @@ template <typename Validator>
     return ::testing::AssertionSuccess();
 }
 
-// `log` contains every expected fragment.
-::testing::AssertionResult log_contains(const std::string& log,
-                                        std::initializer_list<const char*> fragments)
-{
-    for (const char* fragment : fragments) {
-        if (log.find(fragment) == std::string::npos) {
-            return ::testing::AssertionFailure() << "log lacks '" << fragment << "':\n" << log;
-        }
-    }
-    return ::testing::AssertionSuccess();
-}
-
 // No message was published on an OPC UA topic.
 ::testing::AssertionResult no_opcua_topics(const std::vector<MqttTestSubscriber::Message>& messages)
 {
@@ -245,93 +234,12 @@ template <typename Validator>
     return ::testing::AssertionSuccess();
 }
 
-// Runs the gateway executable with its output captured to a file.
-class GatewayProcess
-{
-public:
-    GatewayProcess(const std::filesystem::path& config, const std::filesystem::path& log)
-    {
-        std::string binary = IEG_GATEWAY_BINARY;
-        std::string config_arg = config.string();
-        std::vector<char*> argv{binary.data(), config_arg.data(), nullptr};
-        pid_ = spawn_child(argv.data(), environ, log.string());
-    }
-    ~GatewayProcess()
-    {
-        if (pid_ > 0) {
-            ::kill(pid_, SIGKILL);
-            int status = 0;
-            ::waitpid(pid_, &status, 0);
-        }
-    }
-    GatewayProcess(const GatewayProcess&) = delete;
-    GatewayProcess& operator=(const GatewayProcess&) = delete;
-    GatewayProcess(GatewayProcess&&) = delete;
-    GatewayProcess& operator=(GatewayProcess&&) = delete;
-
-    void signal(int signum) const { ::kill(pid_, signum); }
-
-    // Exit code if the process exited normally within `timeout`.
-    std::optional<int> wait_exit(std::chrono::milliseconds timeout)
-    {
-        const auto deadline = std::chrono::steady_clock::now() + timeout;
-        int status = 0;
-        while (std::chrono::steady_clock::now() < deadline) {
-            if (::waitpid(pid_, &status, WNOHANG) == pid_) {
-                pid_ = -1;
-                return WIFEXITED(status) ? std::optional<int>{WEXITSTATUS(status)} : std::nullopt;
-            }
-            std::this_thread::sleep_for(20ms);
-        }
-        return std::nullopt;
-    }
-
-private:
-    pid_t pid_{-1};
-};
-
-std::string read_file(const std::filesystem::path& path)
-{
-    std::error_code error;
-    const auto size = std::filesystem::file_size(path, error);
-    if (error) {
-        return {};
-    }
-    std::string content(static_cast<std::size_t>(size), '\0');
-    std::ifstream file{path, std::ios::binary};
-    file.read(content.data(), static_cast<std::streamsize>(content.size()));
-    content.resize(static_cast<std::size_t>(file.gcount()));
-    return content;
-}
-
 // ---- Store-and-forward helpers ----
 
 std::string persistence_section(const std::filesystem::path& store, bool enabled = true)
 {
     return std::format("persistence:\n  enabled: {}\n  path: \"{}\"\n  sync: normal\n",
                        enabled ? "true" : "false", store.string());
-}
-
-// Polls the gateway log until it contains `fragment`.
-bool wait_for_log(const std::filesystem::path& log, const std::string& fragment,
-                  std::chrono::milliseconds timeout)
-{
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    while (read_file(log).find(fragment) == std::string::npos) {
-        if (std::chrono::steady_clock::now() >= deadline) {
-            return false;
-        }
-        std::this_thread::sleep_for(50ms);
-    }
-    return true;
-}
-
-// First number captured by `pattern` in `text`, or -1.
-long long first_number(const std::string& text, const std::string& pattern)
-{
-    std::smatch match;
-    const std::regex expression{pattern};
-    return std::regex_search(text, match, expression) ? std::stoll(match[1].str()) : -1;
 }
 
 // The current UTC time in the payloads' timestamp format, e.g. "2026-11-15T21:49:14.943Z".

@@ -154,6 +154,85 @@ jobs:
       - name: Build Docker image
         run: docker build -t modbus-simulator:ci modbus-simulator
 
+  slmp-simulator:
+    name: SLMP simulator (Python 3.12)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        # Standard library only at runtime; pytest for the tests. The C++ SLMP end-to-end tests
+        # (SlmpEndToEnd.*, build-test and sanitizer jobs) run the simulator from source with the
+        # IEG_SIMULATOR_PYTHON interpreter.
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e 'slmp-simulator[dev]'
+
+      - name: Test
+        working-directory: slmp-simulator
+        run: python -m pytest -v
+
+      - name: Build Docker image
+        run: docker build -t slmp-simulator:ci slmp-simulator
+
+  slmp-standalone:
+    name: SLMP module standalone (no third-party packages, sanitizers)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Standalone build and tests
+        # Direct g++ -std=c++20 -Wall -Wextra -Wpedantic -Werror build, the standalone CMake
+        # project (standalone/slmp) with CTest, a check that no FetchContent ran and that the test
+        # executables link only the C/C++ runtime, then ASan+UBSan and TSan runs. Without
+        # --offline: it needs unprivileged user namespaces, which Ubuntu 24.04 runners restrict.
+        run: scripts/slmp/standalone-check.sh --sanitizers "$RUNNER_TEMP/build-slmp"
+
+  slmp-integration:
+    name: SLMP integration test (gateway + Mosquitto + SLMP simulator)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CC: gcc
+      CXX: g++
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install build dependencies and Mosquitto
+        run: |
+          sudo apt-get update && sudo apt-get install -y ninja-build libmbedtls-dev libmodbus-dev \
+            libsqlite3-dev mosquitto mosquitto-clients
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install the SLMP simulator's test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e 'slmp-simulator[dev]'
+
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DGATEWAY_WARNINGS_AS_ERRORS=ON
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: SLMP integration test
+        # CTest (SLMP unit, component and process-level tests, none skippable), the simulator's
+        # pytest suite, and a black-box run of the real gateway executable with
+        # configs/gateway.slmp.example.yaml against the simulator and a real Mosquitto broker.
+        # Ends with "PASS: SLMP integration test" (scripts/slmp/integration-test.sh).
+        env:
+          IEG_PYTHON: python
+          IEG_MOSQUITTO: /usr/sbin/mosquitto
+        run: scripts/slmp/integration-test.sh build
+
   compose-demo:
     name: Compose demo smoke test
     runs-on: ubuntu-24.04
@@ -208,6 +287,20 @@ jobs:
           name: mvp3-smoke-artifacts
           path: ${{ runner.temp }}/mvp3-smoke
           if-no-files-found: ignore
+
+  compose-demo-slmp:
+    name: Compose MVP 5 SLMP demo smoke test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Run MVP 5 SLMP Compose smoke test
+        # SLMP simulator + gateway (configs/gateway.slmp.example.yaml) + Mosquitto
+        # (compose.slmp.yaml): image health checks and non-root users, the 9 SLMP topics and
+        # payloads against the simulator's register map, a simulator restart with recovery in the
+        # same gateway process, and a clean SIGTERM shutdown (scripts/compose-slmp-smoke-test.sh).
+        run: scripts/compose-slmp-smoke-test.sh
 
   format:
     name: clang-format

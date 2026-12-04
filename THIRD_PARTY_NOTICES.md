@@ -16,7 +16,7 @@ informational and not legal advice; the license texts distributed with each comp
 | [SQLite](https://sqlite.org) | ≥ 3.35 (Ubuntu 24.04 package, 3.45.1) | Persistent store-and-forward message store (`gateway_persistence`), linked into the gateway executable; dynamically linked system library (the gateway image installs `libsqlite3-0`) | Public domain |
 | [GoogleTest / GoogleMock](https://github.com/google/googletest) | 1.15.2 | Unit and integration tests only; not part of the gateway executable | BSD-3-Clause |
 | [asyncua](https://github.com/FreeOpcUa/opcua-asyncio) | 1.1.8 | OPC UA server of the Python plant simulator | LGPL-3.0-or-later |
-| [Eclipse Mosquitto](https://github.com/eclipse-mosquitto/mosquitto) | 2.0.22 (`eclipse-mosquitto` image in the Compose demo); Ubuntu package for integration tests | MQTT broker for the demo and the integration tests; not part of the gateway | EPL-2.0 / EDL-1.0 (dual) |
+| [Eclipse Mosquitto](https://github.com/eclipse-mosquitto/mosquitto) | 2.0.22 (`eclipse-mosquitto` image in the Compose demos); Ubuntu packages (`mosquitto`, `mosquitto-clients`) for the integration tests | MQTT broker and command-line clients for the demos and the integration tests; not part of the gateway | EPL-2.0 / EDL-1.0 (dual) |
 
 Versions are the ones pinned in [`cmake/Dependencies.cmake`](cmake/Dependencies.cmake) (by
 SHA256), [`simulator/requirements.txt`](simulator/requirements.txt) and
@@ -24,10 +24,16 @@ SHA256), [`simulator/requirements.txt`](simulator/requirements.txt) and
 24.04 packages used by the build environment and CI; libmodbus likewise, with its exact version
 checked by CMake; SQLite likewise, with its minimum version checked by CMake.
 
+The Mitsubishi SLMP support (MVP 5) adds no third-party component: the gateway's SLMP client is
+implemented in this repository with the C++ standard library and POSIX sockets only (no external
+SLMP/MC protocol library; enforced by the `slmp_dependency_guard` test), and the SLMP simulator
+(`slmp-simulator/`) uses the Python standard library only. The Modbus TCP simulator
+(`modbus-simulator/`) likewise has no runtime dependency.
+
 Additional transitive components are not listed here and are governed by their own licenses:
 
 - the Python packages that asyncua depends on (pinned in `simulator/requirements.txt`) and the
-  simulator's development tools;
+  simulators' development tools (pytest, pytest-asyncio);
 - the Docker base images (`ubuntu:24.04`, `python:3.12-slim`, `eclipse-mosquitto`) and the
   operating-system packages they contain.
 

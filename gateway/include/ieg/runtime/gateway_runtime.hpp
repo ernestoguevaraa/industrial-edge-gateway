@@ -16,10 +16,10 @@
 #include <vector>
 
 // Gateway runtime: wires the acquisition sources (producers: the OPC UA source and one source per
-// Modbus TCP device), the bounded telemetry queue and a telemetry publisher (single consumer
-// thread) together, with bounded shutdown. With a message store it adds store-and-forward (see
-// docs/MVP3_STORE_AND_FORWARD_DESIGN.md). The runtime depends only on the SDK-neutral
-// IAcquisitionSource, ITelemetryPublisher and IMessageStore interfaces.
+// Modbus TCP, Omron FINS/UDP and Mitsubishi SLMP device), the bounded telemetry queue and a
+// telemetry publisher (single consumer thread) together, with bounded shutdown. With a message
+// store it adds store-and-forward (see docs/MVP3_STORE_AND_FORWARD_DESIGN.md). The runtime depends
+// only on the SDK-neutral IAcquisitionSource, ITelemetryPublisher and IMessageStore interfaces.
 namespace ieg::runtime {
 
 // Store-and-forward tuning, used only when the runtime has a message store. Not configurable
@@ -104,7 +104,8 @@ struct ItemDiagnostics
     std::string tag;
     std::string source_id;
     std::string protocol;
-    // Adapter-native locator (the OPC UA NodeId, or "<asset>/<tag>" for a Modbus or FINS point).
+    // Adapter-native locator (the OPC UA NodeId, or "<asset>/<tag>" for a Modbus, FINS or SLMP
+    // point).
     std::string locator;
     std::uint64_t no_value{};
     std::optional<acquisition::NativeStatusCode> last_no_value_status;

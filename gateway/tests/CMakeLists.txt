@@ -6,6 +6,7 @@ add_executable(
   config/fins_config_test.cpp
   config/modbus_config_test.cpp
   config/persistence_config_test.cpp
+  config/slmp_config_test.cpp
   core/bounded_queue_test.cpp
   domain/data_quality_test.cpp
   domain/telemetry_json_test.cpp
@@ -36,6 +37,7 @@ add_executable(
   runtime/multi_source_runtime_test.cpp
   runtime/opcua_source_runtime_test.cpp
   runtime/persistence_factory_test.cpp
+  runtime/slmp_runtime_test.cpp
   runtime/store_forward_runtime_test.cpp
   runtime/telemetry_mapping_test.cpp)
 # The adapter's private headers (gateway/src) are visible to its unit tests only.
@@ -50,6 +52,7 @@ target_link_libraries(
           gateway_modbus_source
           gateway_modbus_tcp
           gateway_fins_source
+          gateway_slmp_source
           libmodbus::libmodbus
           gateway_mqtt
           gateway_opcua_api
@@ -67,6 +70,7 @@ target_compile_definitions(
   gateway_tests PRIVATE IEG_EXAMPLE_CONFIG_PATH="${PROJECT_SOURCE_DIR}/configs/gateway.example.yaml"
                         IEG_MIXED_EXAMPLE_CONFIG_PATH="${PROJECT_SOURCE_DIR}/configs/gateway.mixed.example.yaml"
                         IEG_FINS_EXAMPLE_CONFIG_PATH="${PROJECT_SOURCE_DIR}/configs/gateway.fins.example.yaml"
+                        IEG_SLMP_EXAMPLE_CONFIG_PATH="${PROJECT_SOURCE_DIR}/configs/gateway.slmp.example.yaml"
                         IEG_PERSISTENCE_EXAMPLE_CONFIG_PATH="${PROJECT_SOURCE_DIR}/configs/gateway.persistence.example.yaml")
 gateway_set_warnings(gateway_tests)
 
@@ -75,16 +79,23 @@ gtest_discover_tests(gateway_tests)
 # Real adapters against real external processes, each skipped unless its variable is set:
 #  - IEG_SIMULATOR_PYTHON: interpreter with simulator/requirements.txt (OPC UA simulator)
 #  - IEG_MOSQUITTO: mosquitto broker binary (MQTT publisher)
-#  - both: end-to-end test of the gateway executable
+#  - both: end-to-end tests of the gateway executable (OPC UA/Modbus, and SLMP with the
+#    standard-library SLMP simulator in slmp-simulator/, run by the same interpreter)
 add_executable(
-  gateway_integration_tests integration/gateway_end_to_end_test.cpp integration/mqtt_mosquitto_test.cpp
-                            integration/open62541_simulator_test.cpp integration/opcua_source_simulator_test.cpp)
+  gateway_integration_tests
+  integration/gateway_end_to_end_test.cpp
+  integration/mqtt_mosquitto_test.cpp
+  integration/open62541_simulator_test.cpp
+  integration/opcua_source_simulator_test.cpp
+  integration/slmp_end_to_end_test.cpp)
 target_include_directories(gateway_integration_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(
   gateway_integration_tests PRIVATE gateway_acquisition_opcua gateway_domain gateway_mqtt gateway_opcua_open62541
                                     eclipse-paho-mqtt-c::paho-mqtt3a-static GTest::gtest_main)
-target_compile_definitions(gateway_integration_tests PRIVATE IEG_SIMULATOR_DIR="${PROJECT_SOURCE_DIR}/simulator"
-                                                             IEG_GATEWAY_BINARY="$<TARGET_FILE:gateway>")
+target_compile_definitions(
+  gateway_integration_tests PRIVATE IEG_SIMULATOR_DIR="${PROJECT_SOURCE_DIR}/simulator"
+                                    IEG_SLMP_SIMULATOR_DIR="${PROJECT_SOURCE_DIR}/slmp-simulator"
+                                    IEG_GATEWAY_BINARY="$<TARGET_FILE:gateway>")
 # The end-to-end test runs the real gateway executable.
 add_dependencies(gateway_integration_tests gateway)
 gateway_set_warnings(gateway_integration_tests)

@@ -2,6 +2,7 @@
 
 #include "ieg/modbus/modbus_tcp_source.hpp"
 #include "runtime/fins_source_factory.hpp"
+#include "runtime/slmp_source_factory.hpp"
 
 #include <chrono>
 #include <limits>
@@ -69,6 +70,24 @@ ItemTable::ItemTable(const config::GatewayConfig& config)
         std::vector<ItemBinding> bindings;
         for (const auto& point : device.points) {
             const auto locator = fins_point_locator(point);
+            spec.items.push_back(acquisition::Item{.id = next_id(spec.items), .locator = locator});
+            bindings.push_back(ItemBinding{.asset = point.asset,
+                                           .tag = point.tag,
+                                           .unit = point.unit,
+                                           .locator = locator,
+                                           .protocol = spec.protocol,
+                                           .source = 0});
+        }
+        add_source(std::move(spec), std::move(bindings));
+    }
+    for (const auto& device : config.slmp.devices) {
+        SourceSpec spec{.source_id = device.source_id,
+                        .protocol = std::string{kSlmpTcpProtocol},
+                        .target = device.host + ":" + std::to_string(device.port),
+                        .items = {}};
+        std::vector<ItemBinding> bindings;
+        for (const auto& point : device.points) {
+            const auto locator = slmp_point_locator(point);
             spec.items.push_back(acquisition::Item{.id = next_id(spec.items), .locator = locator});
             bindings.push_back(ItemBinding{.asset = point.asset,
                                            .tag = point.tag,

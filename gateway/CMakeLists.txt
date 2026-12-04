@@ -65,6 +65,15 @@ set(IEG_FINS_GATEWAY_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 set(IEG_FINS_BUILD_TESTS ${GATEWAY_BUILD_TESTS})
 include(FinsTargets)
 
+# Read-only Mitsubishi SLMP module (MVP 5): gateway_slmp_protocol (3E binary codec for Device Read
+# 0401 of D words, error vocabulary, ISlmpClient) and gateway_slmp_tcp (POSIX TCP client). No
+# third-party dependency and no external SLMP library; also buildable on its own with
+# standalone/slmp/CMakeLists.txt. The runtime creates one MitsubishiSlmpSource (gateway_slmp_source)
+# per "slmp" device.
+set(IEG_SLMP_GATEWAY_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+set(IEG_SLMP_BUILD_TESTS ${GATEWAY_BUILD_TESTS})
+include(SlmpTargets)
+
 # Protocol-neutral output publisher abstraction (header-only; no MQTT dependency).
 add_library(gateway_output_api INTERFACE)
 target_include_directories(gateway_output_api INTERFACE include)
@@ -93,17 +102,22 @@ target_link_libraries(gateway_core INTERFACE gateway_domain)
 
 # Gateway runtime: wires configuration, the acquisition sources, the queue, the optional message
 # store (store-and-forward) and the MQTT publisher. Its public interface is SDK- and
-# protocol-neutral; the OPC UA, Modbus TCP and FINS/UDP sources are private wiring of
+# protocol-neutral; the OPC UA, Modbus TCP, FINS/UDP and SLMP sources are private wiring of
 # make_gateway_runtime().
 add_library(
   gateway_runtime STATIC src/runtime/gateway_runtime.cpp src/runtime/runtime_factory.cpp
                          src/runtime/store_forward_consumer.cpp src/runtime/telemetry_mapping.cpp
-                         src/runtime/fins_source_factory.cpp)
+                         src/runtime/fins_source_factory.cpp src/runtime/slmp_source_factory.cpp)
 target_include_directories(gateway_runtime PRIVATE src)
 target_link_libraries(
   gateway_runtime
   PUBLIC gateway_config gateway_core gateway_acquisition_api gateway_output_api gateway_persistence
-  PRIVATE gateway_acquisition_opcua gateway_modbus_source gateway_fins_source gateway_mqtt gateway_opcua_open62541
+  PRIVATE gateway_acquisition_opcua
+          gateway_modbus_source
+          gateway_fins_source
+          gateway_slmp_source
+          gateway_mqtt
+          gateway_opcua_open62541
           spdlog::spdlog)
 gateway_set_warnings(gateway_runtime)
 

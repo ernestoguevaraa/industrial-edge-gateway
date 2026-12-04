@@ -603,7 +603,7 @@ private:
         return state == "Connected" ? spdlog::level::info : spdlog::level::debug;
     }
 
-    // component is the protocol ("opcua", "modbus_tcp", "fins_udp"), as in the MVP 1
+    // component is the protocol ("opcua", "modbus_tcp", "fins_udp", "slmp_tcp"), as in the MVP 1
     // "component=opcua".
     static void log_source_status(const detail::SourceSpec& source, const StatusEvent& event)
     {

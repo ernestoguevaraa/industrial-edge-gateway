@@ -1,0 +1,58 @@
+# MVP 5 demo stack: Mitsubishi SLMP PLC simulator (3E binary over TCP) -> C++20 edge gateway
+# (configs/gateway.slmp.example.yaml) -> Eclipse Mosquitto.
+#
+# Mosquitto is reused unchanged from compose.yaml (extends). The gateway service is defined in
+# full rather than extended, because compose.yaml's gateway depends on the OPC UA plant
+# simulator, which this stack does not run.
+#
+# DEMO ONLY, not a production security configuration: anonymous MQTT without TLS, and SLMP, which
+# is plaintext and unauthenticated by design. Host ports are published on 127.0.0.1 only. The
+# demos share the MQTT host port, so run one at a time (or set IEG_*_HOST_PORT).
+#
+#   docker compose -f compose.slmp.yaml up --build -d --wait
+#   docker compose -f compose.slmp.yaml exec mosquitto mosquitto_sub -t 'industrial/#' -v
+#   docker compose -f compose.slmp.yaml down
+name: industrial-edge-gateway-slmp
+
+services:
+  mosquitto:
+    extends:
+      file: compose.yaml
+      service: mosquitto
+
+  slmp-simulator:
+    build: ./slmp-simulator
+    image: ieg/slmp-simulator:mvp5
+    ports:
+      - "127.0.0.1:${IEG_SLMP_HOST_PORT:-5000}:5000" # optional: read with any SLMP client
+    healthcheck:
+      # Test inherited from the image (a real SLMP Device Read of D0); only the timing is tuned.
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 30s
+      start_interval: 1s
+
+  edge-gateway:
+    build:
+      context: .
+      dockerfile: docker/gateway/Dockerfile
+    # Own tag, so the demos never overwrite each other's gateway image (same Dockerfile and
+    # sources).
+    image: ieg/edge-gateway:mvp5
+    command: ["/etc/ieg/gateway.yaml"]
+    volumes:
+      # The SLMP demo configuration (service names slmp-simulator and mosquitto). Edit it and run
+      # `docker compose -f compose.slmp.yaml restart edge-gateway`; no rebuild needed.
+      - ./configs/gateway.slmp.example.yaml:/etc/ieg/gateway.yaml:ro
+    environment:
+      IEG_LOG_LEVEL: info
+    depends_on:
+      # Only reduces startup noise: the gateway reconnects to both services on its own.
+      slmp-simulator:
+        condition: service_healthy
+      mosquitto:
+        condition: service_healthy
+    # Bounded shutdown: at most one SLMP request timeout plus one connect timeout, then the queue
+    # drain and the MQTT teardown.
+    stop_grace_period: 15s

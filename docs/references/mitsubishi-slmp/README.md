@@ -1,8 +1,12 @@
 # Mitsubishi Electric SLMP / MC Protocol — engineering reference
 
-**Status:** protocol reference only. No Mitsubishi SLMP adapter is implemented in this
-repository. These notes are not a vendor certification, a substitute for the current
-manufacturer manuals, or a PLC compatibility guarantee.
+**Status:** protocol reference. MVP 5 implements read-only acquisition of D-register words
+over SLMP 3E binary/TCP (Device Read 0401/0000): client, decoders, acquisition source, `slmp:`
+configuration, runtime integration and a PLC simulator for tests. It has **not** been tested
+against a real PLC. See [MVP5_SLMP_DESIGN.md](../../MVP5_SLMP_DESIGN.md)
+for the implemented subset, test vectors and open points. These notes are not a vendor
+certification, a substitute for the current manufacturer manuals, or a PLC compatibility
+guarantee.
 
 ## Official sources
 

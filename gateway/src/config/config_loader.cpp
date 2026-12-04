@@ -164,6 +164,28 @@ constexpr std::array<EnumName<FinsWordOrder>, 2> kFinsWordOrders{{
 constexpr std::int64_t kMaxFinsWordsPerRead = 999;
 constexpr std::int64_t kMaxFinsDmAreaWords = 65'536;
 
+constexpr std::array<EnumName<SlmpDataType>, 6> kSlmpTypes{{
+    {"bool", SlmpDataType::Bool},
+    {"uint16", SlmpDataType::UInt16},
+    {"int16", SlmpDataType::Int16},
+    {"uint32", SlmpDataType::UInt32},
+    {"int32", SlmpDataType::Int32},
+    {"float32", SlmpDataType::Float32},
+}};
+
+constexpr std::array<EnumName<SlmpWordOrder>, 2> kSlmpWordOrders{{
+    {"high_word_first", SlmpWordOrder::HighWordFirst},
+    {"low_word_first", SlmpWordOrder::LowWordFirst},
+}};
+
+// SLMP limits (docs/MVP5_SLMP_DESIGN.md §5, §12): 960 words per Device Read in word units, 3-byte
+// device numbers (D0..D16777215), monitoring timer in 250 ms units (1..65535; 0 = wait forever is
+// not allowed).
+constexpr std::int64_t kMaxSlmpWordsPerRead = 960;
+constexpr std::int64_t kMaxSlmpDAreaWords = std::int64_t{1} << 24;
+constexpr std::int64_t kSlmpTimerUnitMs = 250;
+constexpr std::int64_t kMaxSlmpMonitoringTimerMs = 65'535 * kSlmpTimerUnitMs;
+
 constexpr std::array<EnumName<StoreOverflow>, 2> kStoreOverflows{{
     {"drop_oldest", StoreOverflow::DropOldest},
     {"reject_new", StoreOverflow::RejectNew},
@@ -511,14 +533,15 @@ private:
         if (root.IsNull()) {
             add_error(root.Mark(), "",
                       "configuration is empty; expected a mapping with key mqtt and at least one "
-                      "acquisition source (opcua with assets, and/or modbus, and/or fins)");
+                      "acquisition source (opcua with assets, and/or modbus, and/or fins, and/or "
+                      "slmp)");
             return config;
         }
         if (!expect_map(root, "")) {
             return config;
         }
         check_keys(root, "",
-                   {"opcua", "mqtt", "runtime", "persistence", "assets", "modbus", "fins"});
+                   {"opcua", "mqtt", "runtime", "persistence", "assets", "modbus", "fins", "slmp"});
 
         const auto opcua = field(root, "opcua", "", false);
         if (opcua) {
@@ -545,13 +568,17 @@ private:
         if (fins) {
             config.fins = parse_fins(*fins);
         }
+        const auto slmp = field(root, "slmp", "", false);
+        if (slmp) {
+            config.slmp = parse_slmp(*slmp);
+        }
         check_sources(root, opcua.has_value(), assets.has_value(),
-                      modbus.has_value() || fins.has_value());
+                      modbus.has_value() || fins.has_value() || slmp.has_value());
         return config;
     }
 
     // OPC UA is configured by opcua + assets together; at least one source must exist.
-    // `polled` is true when a modbus or fins section is present.
+    // `polled` is true when a modbus, fins or slmp section is present.
     void check_sources(const YAML::Node& root, bool opcua, bool assets, bool polled)
     {
         if (opcua && !assets) {
@@ -563,7 +590,8 @@ private:
         } else if (!opcua && !polled) {
             add_error(root.Mark(), "",
                       "no acquisition source configured; expected 'opcua' with 'assets' "
-                      "(OPC UA) and/or 'modbus' (Modbus TCP) and/or 'fins' (Omron FINS/UDP)");
+                      "(OPC UA) and/or 'modbus' (Modbus TCP) and/or 'fins' (Omron FINS/UDP) "
+                      "and/or 'slmp' (Mitsubishi SLMP)");
         }
     }
 
@@ -1135,6 +1163,14 @@ private:
                                             "an integer between 0 and 5000", false)) {
             device.retry_delay = std::chrono::milliseconds{*delay};
         }
+        parse_retryable_end_codes(node, path, "FINS", device.retryable_end_codes);
+    }
+
+    // retryable_end_codes: optional sequence of distinct nonzero end codes ("0x1234"), shared by
+    // FINS and SLMP.
+    void parse_retryable_end_codes(const YAML::Node& node, const std::string& path,
+                                   std::string_view protocol, std::vector<std::uint16_t>& out)
+    {
         const auto codes = field(node, "retryable_end_codes", path, false);
         if (!codes) {
             return;
@@ -1149,7 +1185,7 @@ private:
         std::size_t index = 0;
         for (const auto& entry : *codes) {
             const auto entry_path = std::format("{}[{}]", codes_path, index++);
-            const auto code = parse_end_code(entry, entry_path);
+            const auto code = parse_end_code(entry, entry_path, protocol);
             if (!code) {
                 continue;
             }
@@ -1158,15 +1194,16 @@ private:
                           std::format("duplicate end code 0x{:04X}", *code));
                 continue;
             }
-            device.retryable_end_codes.push_back(*code);
+            out.push_back(*code);
         }
     }
 
     // A nonzero 16-bit end code written as 0x followed by exactly four hex digits.
-    std::optional<std::uint16_t> parse_end_code(const YAML::Node& node, const std::string& path)
+    std::optional<std::uint16_t> parse_end_code(const YAML::Node& node, const std::string& path,
+                                                std::string_view protocol)
     {
-        constexpr std::string_view expected =
-            "a nonzero FINS end code written as 0x and four hex digits, e.g. \"0x0201\"";
+        const std::string expected = std::format(
+            "a nonzero {} end code written as 0x and four hex digits, e.g. \"0x0201\"", protocol);
         if (!node.IsScalar()) {
             add_error(node.Mark(), path,
                       std::format("expected {}, got {}", expected, kind_of(node)));
@@ -1239,16 +1276,29 @@ private:
                                  const std::optional<Marked<std::int64_t>>& bit,
                                  const std::optional<Marked<double>>& scale)
     {
-        const auto type_name = name_of(kFinsTypes, type.value);
-        const bool wide = fins_width(type.value) == 2;
-        const bool is_bool = type.value == FinsDataType::Bool;
+        check_word_bit_scale(node, path, name_of(kFinsTypes, type.value),
+                             fins_width(type.value) == 2, type.value == FinsDataType::Bool,
+                             word_order ? std::optional{word_order->mark}
+                                        : std::optional<YAML::Mark>{},
+                             names_of(kFinsWordOrders), bit, scale);
+    }
+
+    // The option rules shared by FINS DM and SLMP D points: word_order exactly for 32-bit types,
+    // bit exactly for bool, no scale for bool.
+    void check_word_bit_scale(const YAML::Node& node, const std::string& path,
+                              std::string_view type_name, bool wide, bool is_bool,
+                              const std::optional<YAML::Mark>& word_order,
+                              const std::string& word_order_names,
+                              const std::optional<Marked<std::int64_t>>& bit,
+                              const std::optional<Marked<double>>& scale)
+    {
         if (wide && !word_order && !node["word_order"].IsDefined()) {
             add_error(node.Mark(), path,
                       std::format("missing required key 'word_order' for 32-bit type '{}'; "
                                   "expected one of: {}",
-                                  type_name, names_of(kFinsWordOrders)));
+                                  type_name, word_order_names));
         } else if (!wide && word_order) {
-            add_error(word_order->mark, child_path(path, "word_order"),
+            add_error(*word_order, child_path(path, "word_order"),
                       std::format("is only valid for 32-bit types (uint32, int32, float32), not "
                                   "'{}'",
                                   type_name));
@@ -1283,6 +1333,261 @@ private:
             add_error(address.mark, child_path(path, "dm_address"),
                       std::format("'{}' needs {} words in one read, but max_words_per_read is {}",
                                   name_of(kFinsTypes, type), width, device.max_words_per_read));
+        }
+    }
+
+    // ---- Mitsubishi SLMP (3E binary, TCP) -------------------------------------------------------
+
+    SlmpConfig parse_slmp(const YAML::Node& node)
+    {
+        constexpr std::string_view path = "slmp";
+        SlmpConfig slmp;
+        if (!expect_map(node, path)) {
+            return slmp;
+        }
+        check_keys(node, path, {"devices"});
+        if (const auto devices = field(node, "devices", path, true)) {
+            if (expect_non_empty_sequence(*devices, "slmp.devices", "device")) {
+                std::size_t index = 0;
+                for (const auto& device : *devices) {
+                    slmp.devices.push_back(
+                        parse_slmp_device(device, std::format("slmp.devices[{}]", index++)));
+                }
+            }
+        }
+        return slmp;
+    }
+
+    SlmpDeviceConfig parse_slmp_device(const YAML::Node& node, const std::string& path)
+    {
+        SlmpDeviceConfig device;
+        if (!expect_map(node, path)) {
+            return device;
+        }
+        check_keys(node, path,
+                   {"source_id", "host", "port", "route", "monitoring_timer_ms", "poll_interval_ms",
+                    "timeout_ms", "connect_timeout_ms", "max_words_per_read", "d_area_words",
+                    "max_gap_words", "retry", "points"});
+        parse_source_id(node, path, device.source_id);
+        if (const auto host = read_string(node, "host", path)) {
+            check_host(*host, child_path(path, "host"));
+            device.host = host->value;
+        }
+        // Required: SLMP has no standard port.
+        if (const auto port = read_integer(node, "port", path, 1, 65'535,
+                                           "an integer between 1 and 65535 (the PLC's configured "
+                                           "SLMP/MC protocol TCP port)")) {
+            device.port = static_cast<std::uint16_t>(*port);
+        }
+        if (const auto route = field(node, "route", path, false)) {
+            device.route = parse_slmp_route(*route, child_path(path, "route"));
+        }
+        if (const auto timer = read_marked_integer(
+                node, "monitoring_timer_ms", path, kSlmpTimerUnitMs, kMaxSlmpMonitoringTimerMs,
+                std::format("an integer between {} and {}", kSlmpTimerUnitMs,
+                            kMaxSlmpMonitoringTimerMs),
+                false)) {
+            if (timer->value % kSlmpTimerUnitMs != 0) {
+                add_error(timer->mark, child_path(path, "monitoring_timer_ms"),
+                          std::format("{} is not a multiple of {} ms (the SLMP monitoring timer "
+                                      "unit)",
+                                      timer->value, kSlmpTimerUnitMs));
+            } else {
+                device.monitoring_timer = std::chrono::milliseconds{timer->value};
+            }
+        }
+        parse_poll_timing(node, path, device.poll_interval, device.timeout);
+        if (const auto connect = read_integer(node, "connect_timeout_ms", path, 10, 60'000,
+                                              "an integer between 10 and 60000", false)) {
+            device.connect_timeout = std::chrono::milliseconds{*connect};
+        }
+        parse_slmp_limits(node, path, device);
+        if (const auto retry = field(node, "retry", path, false)) {
+            parse_slmp_retry(*retry, child_path(path, "retry"), device);
+        }
+        if (const auto points = field(node, "points", path, true)) {
+            const auto points_path = child_path(path, "points");
+            if (expect_non_empty_sequence(*points, points_path, "point")) {
+                std::size_t index = 0;
+                for (const auto& point : *points) {
+                    device.points.push_back(parse_slmp_point(
+                        point, std::format("{}[{}]", points_path, index++), device));
+                }
+            }
+        }
+        return device;
+    }
+
+    // route: { network, station, module_io, multidrop }, each optional, decimal or 0x-prefixed
+    // hex. Byte/word ranges only: the PLC validates the routing and answers with an end code.
+    SlmpRouteConfig parse_slmp_route(const YAML::Node& node, const std::string& path)
+    {
+        SlmpRouteConfig route;
+        if (!expect_map(node, path)) {
+            return route;
+        }
+        check_keys(node, path, {"network", "station", "module_io", "multidrop"});
+        constexpr std::string_view byte = "an integer between 0 and 255 (decimal, or hex such "
+                                          "as 0xFF)";
+        if (const auto network = read_integer_or_hex(node, "network", path, 0xFF, byte)) {
+            route.network = static_cast<std::uint8_t>(*network);
+        }
+        if (const auto station = read_integer_or_hex(node, "station", path, 0xFF, byte)) {
+            route.station = static_cast<std::uint8_t>(*station);
+        }
+        if (const auto module_io = read_integer_or_hex(
+                node, "module_io", path, 0xFFFF,
+                "an integer between 0 and 65535 (decimal, or hex such as 0x03FF)")) {
+            route.module_io = static_cast<std::uint16_t>(*module_io);
+        }
+        if (const auto multidrop = read_integer_or_hex(node, "multidrop", path, 0xFF, byte)) {
+            route.multidrop = static_cast<std::uint8_t>(*multidrop);
+        }
+        return route;
+    }
+
+    // An optional unquoted integer in 0..max, decimal or 0x-prefixed hexadecimal.
+    std::optional<std::int64_t> read_integer_or_hex(const YAML::Node& map, std::string_view key,
+                                                    std::string_view path, std::int64_t max,
+                                                    std::string_view expected)
+    {
+        const auto node = field(map, key, path, false);
+        if (!node) {
+            return std::nullopt;
+        }
+        const auto key_path = child_path(path, key);
+        if (!node->IsScalar() || node->Tag() == "!") {
+            add_error(node->Mark(), key_path,
+                      std::format("expected {}, got {}", expected,
+                                  node->IsScalar() ? "a quoted string" : kind_of(*node)));
+            return std::nullopt;
+        }
+        const std::string& text = node->Scalar();
+        const bool hex = text.starts_with("0x") || text.starts_with("0X");
+        const char* const begin = text.data() + (hex ? 2 : 0);
+        const char* const end = text.data() + text.size();
+        std::uint64_t value{};
+        const auto [ptr, ec] = std::from_chars(begin, end, value, hex ? 16 : 10);
+        if (begin == end || ec != std::errc{} || ptr != end) {
+            add_error(node->Mark(), key_path, std::format("expected {}, got '{}'", expected, text));
+            return std::nullopt;
+        }
+        if (value > static_cast<std::uint64_t>(max)) {
+            add_error(node->Mark(), key_path,
+                      std::format("invalid value {}; expected {}", text, expected));
+            return std::nullopt;
+        }
+        return static_cast<std::int64_t>(value);
+    }
+
+    void parse_slmp_limits(const YAML::Node& node, const std::string& path,
+                           SlmpDeviceConfig& device)
+    {
+        if (const auto words = read_integer(
+                node, "max_words_per_read", path, 1, kMaxSlmpWordsPerRead,
+                std::format("an integer between 1 and {}", kMaxSlmpWordsPerRead), false)) {
+            device.max_words_per_read = static_cast<std::uint16_t>(*words);
+        }
+        if (const auto area = read_integer(
+                node, "d_area_words", path, 1, kMaxSlmpDAreaWords,
+                std::format("an integer between 1 and {} (number of D registers, D0..D(n-1))",
+                            kMaxSlmpDAreaWords),
+                false)) {
+            device.d_area_words = static_cast<std::uint32_t>(*area);
+        }
+        if (const auto gap = read_integer(
+                node, "max_gap_words", path, 0, kMaxSlmpWordsPerRead - 1,
+                std::format("an integer between 0 and {}", kMaxSlmpWordsPerRead - 1), false)) {
+            device.max_gap_words = static_cast<std::uint16_t>(*gap);
+        }
+    }
+
+    // retry: { max_attempts: 1..5, retry_delay_ms: 0..5000, retryable_end_codes: ["0xC059"] }
+    void parse_slmp_retry(const YAML::Node& node, const std::string& path, SlmpDeviceConfig& device)
+    {
+        if (!expect_map(node, path)) {
+            return;
+        }
+        check_keys(node, path, {"max_attempts", "retry_delay_ms", "retryable_end_codes"});
+        if (const auto attempts = read_integer(node, "max_attempts", path, 1, 5,
+                                               "an integer between 1 and 5", false)) {
+            device.max_attempts = static_cast<std::uint8_t>(*attempts);
+        }
+        if (const auto delay = read_integer(node, "retry_delay_ms", path, 0, 5'000,
+                                            "an integer between 0 and 5000", false)) {
+            device.retry_delay = std::chrono::milliseconds{*delay};
+        }
+        parse_retryable_end_codes(node, path, "SLMP", device.retryable_end_codes);
+    }
+
+    SlmpPointConfig parse_slmp_point(const YAML::Node& node, const std::string& path,
+                                     const SlmpDeviceConfig& device)
+    {
+        SlmpPointConfig point;
+        if (!expect_map(node, path)) {
+            return point;
+        }
+        check_keys(node, path,
+                   {"asset", "tag", "unit", "d_address", "type", "word_order", "bit", "scale"});
+        const auto asset = read_string(node, "asset", path);
+        if (asset) {
+            check_asset(*asset, child_path(path, "asset"));
+            point.asset = asset->value;
+        }
+        if (const auto tag = read_string(node, "tag", path)) {
+            check_tag(*tag, child_path(path, "tag"), asset);
+            point.tag = tag->value;
+        }
+        if (const auto unit = read_string(node, "unit", path, false)) {
+            point.unit = unit->value;
+        }
+        const auto address = read_marked_integer(
+            node, "d_address", path, 0, kMaxSlmpDAreaWords - 1,
+            std::format("a decimal D register number between 0 and {} (D100 is 100)",
+                        kMaxSlmpDAreaWords - 1));
+        const auto type = read_enum(node, "type", path, kSlmpTypes);
+        const auto word_order = read_enum(node, "word_order", path, kSlmpWordOrders, false);
+        const auto bit =
+            read_marked_integer(node, "bit", path, 0, 15, "a bit number between 0 and 15", false);
+        const auto scale = read_scale(node, "scale", path);
+
+        point.d_address = address ? static_cast<std::uint32_t>(address->value) : point.d_address;
+        point.type = type ? type->value : point.type;
+        point.word_order =
+            word_order ? std::optional{word_order->value} : std::optional<SlmpWordOrder>{};
+        point.bit = bit ? std::optional{static_cast<std::uint8_t>(bit->value)}
+                        : std::optional<std::uint8_t>{};
+        point.scale = scale ? std::optional{scale->value} : std::optional<double>{};
+        if (type) {
+            check_word_bit_scale(node, path, name_of(kSlmpTypes, type->value),
+                                 slmp_width(type->value) == 2, type->value == SlmpDataType::Bool,
+                                 word_order ? std::optional{word_order->mark}
+                                            : std::optional<YAML::Mark>{},
+                                 names_of(kSlmpWordOrders), bit, scale);
+            if (address) {
+                check_d_range(path, *address, type->value, device);
+            }
+        }
+        return point;
+    }
+
+    // Every word of the point must lie in the device's D range and fit one read.
+    void check_d_range(const std::string& path, const Marked<std::int64_t>& address,
+                       SlmpDataType type, const SlmpDeviceConfig& device)
+    {
+        const auto width = static_cast<std::int64_t>(slmp_width(type));
+        const auto last = address.value + width - 1;
+        const auto area = static_cast<std::int64_t>(device.d_area_words);
+        if (last >= area) {
+            add_error(address.mark, child_path(path, "d_address"),
+                      std::format("'{}' at d_address {} needs D{}..D{}, beyond the D range "
+                                  "D0..D{} (d_area_words {})",
+                                  name_of(kSlmpTypes, type), address.value, address.value, last,
+                                  area - 1, area));
+        } else if (width > device.max_words_per_read) {
+            add_error(address.mark, child_path(path, "d_address"),
+                      std::format("'{}' needs {} words in one read, but max_words_per_read is {}",
+                                  name_of(kSlmpTypes, type), width, device.max_words_per_read));
         }
     }
 
