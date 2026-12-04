@@ -84,6 +84,13 @@ struct FinsSourceOptions
     // Unconfigured DM words a read block may bridge between two points (0 = never read a word
     // that no point covers).
     std::uint16_t max_gap_words{0};
+    // After this many consecutive cycles without any answer from the PLC (timeouts or send
+    // failures; an end code or a malformed response is an answer), the client is closed and
+    // reopened before every further cycle until the PLC answers again. Reopening resolves the
+    // host name again and binds a new socket, so a PLC whose name now points to another address
+    // (a replaced device, a recreated container) is found again. 0 = never reopen for this
+    // reason. The default equals the retry policy's default failed_cycles_before_backoff.
+    std::uint32_t reopen_after_unanswered_cycles{3};
 };
 
 // Creates the client; called on the worker thread, which also uses and destroys it.
@@ -109,15 +116,19 @@ using FinsClientFactory = std::function<std::unique_ptr<IFinsClient>()>;
 //  - Timeout or send failure: the block's and all remaining blocks' points are Bad (same
 //    diagnostic) and the cycle ends: the PLC is not reachable now.
 //  - Socket failure: like a timeout, and the client is closed and reopened before the next cycle.
+//  - After reopen_after_unanswered_cycles consecutive cycles in which the PLC answered nothing,
+//    the client is also reopened before every further cycle (new socket, host name resolved
+//    again), until the PLC answers.
 //  - Invalid request (cannot happen for validated points): the block's points are Bad.
 // A cycle in which no block was read successfully is a failed cycle; consecutive failed cycles
 // stretch the next poll by the policy's backoff (with jitter). A block is never split on an end
 // code: this module does not interpret end codes.
 //
-// Status: Connecting when the client is (re)opened; Connected when the PLC answers (success, end
-// code or malformed response) for the first time after Connecting/Disconnected; Disconnected
-// (with the error) when a cycle ends because the PLC or the socket failed, or the client cannot be
-// created or opened. Only transitions are reported. A deliberate stop reports nothing.
+// Status: Connecting when the client is (re)opened, also for the reopen after unanswered cycles;
+// Connected when the PLC answers (success, end code or malformed response) for the first time
+// after Connecting/Disconnected; Disconnected (with the error) when a cycle ends because the PLC
+// or the socket failed, or the client cannot be created or opened. Only transitions are
+// reported. A deliberate stop reports nothing.
 //
 // Threading and shutdown as ModbusTcpSource: one worker thread owns the client and invokes every
 // callback, serialized. stop() ends waits at once; a request in progress completes first, so

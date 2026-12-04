@@ -41,10 +41,52 @@ Design, status and validation: [docs/MVP4_FINS_DESIGN.md](docs/MVP4_FINS_DESIGN.
   timestamp; failed reads are counted per item with the raw end code as `last_status`. Example:
   `configs/gateway.fins.example.yaml`; troubleshooting: `docs/RUNBOOK.md`. Existing configurations
   are unaffected.
+- Step 5: **FINS/UDP PLC simulator, Compose demo and process-level tests.** `fins-simulator/`:
+  a Python standard-library FINS/UDP server answering Memory Area Read (`01 01`) of DM words like a
+  CJ2 Ethernet port (read-only: every other command gets an end code and never changes memory),
+  with a deterministic press model (D29001..D29013, every gateway data type, both word orders),
+  configurable PLC address, DM limits and fixed response port, JSON fault scenarios reloadable
+  with SIGHUP (lost, late, duplicated, misrouted, malformed responses, end codes, memory
+  overrides, frozen values), a read-only probe and a FINS health check; 205 pytest tests.
+  `compose.fins.yaml` with `configs/gateway.fins.demo.yaml` and its smoke test
+  (`scripts/compose-fins-smoke-test.sh`). `scripts/fins/process-integration-test.sh` (CTest
+  `fins_process_integration`): the gateway executable, the simulator and Mosquitto as separate
+  processes, covering normal telemetry, every fault family, silent PLC, PLC restart, fixed
+  response port, wrong node and a host name that moves to another address. CI: jobs
+  `fins-simulator` and `compose-demo-fins`; `mosquitto-clients` in the build and sanitizer jobs.
+  Findings: docs/MVP4_FINS_DESIGN.md §14.
 - Standalone build of the FINS module without FetchContent or third-party packages
   (`standalone/fins/`, `scripts/fins/standalone-check.sh`, optionally with no network at all via
   `scripts/fins/offline-exec.sh`); the module is also part of the main build and its CTest suite
   (label `fins`, including an include-whitelist dependency guard).
+- CI job `scripts`: every script under `scripts/` and `bench/` with a shebang must be committed
+  executable, all tracked shell scripts pass shellcheck (warning level), and actionlint checks
+  the workflow. The FINS process-level test uploads its logs when a build or sanitizer job
+  fails. The `fins-simulator` job has a time limit and stops waiting for the image's health
+  check as soon as the container is no longer running.
+
+### Fixed
+
+- FINS simulator: Docker's health probes went through the fault rules, so they consumed a
+  scenario (e.g. all ten faults of `misrouted.json` during `docker compose up --wait`, before the
+  gateway started) and could fail because of it. Requests of the health check node
+  (`FINS_SIM_HEALTHCHECK_NODE`, automatically 254) are now never faulted and not counted by the
+  rules.
+- FINS process-level test: the address-change phase no longer needs user namespaces (which
+  Ubuntu 24.04 may restrict, turning the phase into a skip in CI); it resolves the PLC's name
+  through a test-only `LD_PRELOAD` library and always runs.
+- FINS Compose smoke test: the simulator's logs from before its recreation are kept and checked
+  too, and the placeholder container is removed when the test fails.
+- FINS: a PLC whose host name starts pointing to another address while the gateway runs (a
+  replaced device, a recreated container) was polled at the old address indefinitely, because
+  the name was resolved only when the socket was opened (at start and after socket errors).
+  `OmronFinsSource` now reopens the client, resolving the name again, before every poll once
+  three consecutive polls got no answer (`FinsSourceOptions::reopen_after_unanswered_cycles`;
+  end codes and malformed responses are answers and never cause a reopen).
+- Scripts called by path (CI steps, `sanitizer-tests.sh`, `standalone-check.sh --offline`, the
+  benchmarks) lacked the executable bit and failed with exit code 126.
+- `scripts/compose-smoke-test.sh`: a payload mismatch crashed the validator with a Python
+  `KeyError`/`NameError` (shell quoting) instead of reporting the mismatch.
 
 ## v0.3.0 — MVP 3: SQLite store-and-forward (experimental pre-release)
 

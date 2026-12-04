@@ -1,11 +1,13 @@
 # MVP 4 — Omron FINS/UDP read-only acquisition (design and status)
 
-**Status: steps 1–4 of 6 implemented — read-only `FinsUdpClient`, FINS codec, DM value decoders,
-retry/backoff policy, the `OmronFinsSource` acquisition source, and its integration into the
-gateway runtime and the YAML configuration (`fins:` section, protocol `fins_udp`).** The FINS
-module still builds and is tested on its own (standalone CMake project); configurations without a
-`fins` section behave exactly as before.
-Nothing here has been tested against a real Omron PLC. Current state, open work and handoff
+**Status: steps 1–5 of 6 implemented — read-only `FinsUdpClient`, FINS codec, DM value decoders,
+retry/backoff policy, the `OmronFinsSource` acquisition source, its integration into the
+gateway runtime and the YAML configuration (`fins:` section, protocol `fins_udp`), and its
+validation against a separate FINS/UDP PLC simulator process through the complete telemetry
+pipeline (§14).** The FINS module still builds and is tested on its own (standalone CMake
+project); configurations without a `fins` section behave exactly as before.
+Nothing here has been tested against a real Omron PLC. Current state, open work and handoff:
+§13 and §14.
 
 Protocol notes and their evidence levels: [references/omron-fins](references/omron-fins/README.md).
 Where a vendor manual (W342/W465) contradicts this document, the manual governs.
@@ -16,7 +18,7 @@ Where a vendor manual (W342/W465) contradicts this document, the manual governs.
 | 2 | DM value decoders (bool bit, uint16/int16, uint32/int32/float32 with explicit word order, scaling) and failure classification / retry / backoff policy | **Done (§9, §10)** |
 | 3 | `OmronFinsSource` (`IAcquisitionSource`): DM read planning (grouping), polling, error handling, status, backoff | **Done (§11)** |
 | 4 | Runtime integration (`make_gateway_runtime()`, protocol `fins_udp`) and `fins:` YAML configuration | **Done (§12)** |
-| 5 | Python standard-library FINS/UDP simulator and process-level integration tests | Planned |
+| 5 | Python standard-library FINS/UDP simulator, Compose demo and process-level integration tests | **Done (§14)** |
 | 6 | Final review for delivery | Planned |
 
 ## 1. Place in the architecture
@@ -204,7 +206,7 @@ GoogleTest, because GoogleTest comes from github.com through FetchContent.
 - `fins_read_plan_tests` (6 cases, step 3): contiguous merge in address order, overlapping points
   (bits of one word, 32-bit over a word), gap bridging only up to `max_gap_words`, word limit
   (a 32-bit point is never cut), end of the address space, poll grid.
-- `fins_source_tests` (16 cases, step 3), with a manual clock and a thread-safe fake PLC
+- `fins_source_tests` (21 cases, step 3; 5 added by the step 5 fix), with a manual clock and a thread-safe fake PLC
   (`fins_source_test_support.hpp`): configuration and `start()` validation (single start kept
   after an invalid request, second start rejected, stop before start, stop idempotent and final,
   no status on stop); grouped requests and every type decoded with the exact update fields;
@@ -213,8 +215,10 @@ GoogleTest, because GoogleTest comes from github.com through FetchContent.
   cycle ended with all remaining points Bad, Disconnected, recovery; single timeout recovered
   within the cycle; retry pause on the injected clock and poll grid kept; socket failure closes
   and reopens; open and factory failures; backoff sequence (1 s, 4 s, 8 s, 16 s, capped, back on
-  the grid); partial failure is not a failed cycle; one case over real UDP with `FinsUdpClient`
-  against the fake PLC peer.
+  the grid); partial failure is not a failed cycle; reopen after unanswered cycles (before every
+  further cycle until an answer, an answer resets the count, end codes never reopen, disabled with
+  0, a failed reopen is reported and retried); two cases over real UDP with `FinsUdpClient`
+  against the fake PLC peer (polling; a reopened socket after an unanswered cycle).
 - GoogleTest, in `gateway_tests` (step 4; these need yaml-cpp and the runtime, so they are part
   of the full build only):
   - `FinsConfig.*` (28 cases, `tests/config/fins_config_test.cpp`): documented defaults, default
@@ -251,8 +255,9 @@ so the move is mechanical: `FINS_TEST(S, N)` → `TEST(S, N)`, `CHECK(c)` → `E
 (`fake_fins_peer.hpp`, `scripted_fins_client.hpp`, `fins_source_test_support.hpp`) do not depend
 on the harness.
 
-Not covered yet: the Python simulator and process-level tests (step 5), behavior under real
-packet loss/reordering on a network, and any real PLC.
+Since step 5, the gateway executable is also tested against the Python FINS/UDP simulator as a
+separate process (§14). Not covered yet: behavior under real packet loss/reordering on a network,
+and any real PLC.
 
 ## 8. Decisions and open points
 
@@ -380,6 +385,14 @@ grid `previous + poll_interval`; overrun slots are skipped (no burst).
 | Timeout / send failure | Bad, `timeout` / `send_failed` | remaining blocks Bad with the same diagnostic; cycle ends | Disconnected |
 | Socket failure | Bad, `receive_failed` / … | as above; client closed, reopened next cycle | Disconnected, then Connecting |
 
+- **Reopen after unanswered cycles** (step 5 fix, §14.4 finding 1): once
+  `FinsSourceOptions::reopen_after_unanswered_cycles` (default 3, 0 = never) consecutive cycles got
+  no answer at all (timeout or send failure; an end code or a malformed response is an answer and
+  resets the count), the client is closed and reopened before every further cycle until the PLC
+  answers. `FinsUdpClient::open()` resolves the host name and binds a new socket, so a PLC whose
+  name now points to another address is found again. Each reopen reports `Connecting`, then
+  `Connected` or `Disconnected`, like the reopen after a socket failure.
+
 - Updates never carry a value for a failure and never repeat an old value; `source_timestamp`
   is always empty; `native_status` is set only for end codes.
 - **Failed cycle** = a cycle in which no block was read successfully (also a cycle in which the
@@ -426,7 +439,8 @@ are all reported at once, like every other section.
 
 Deliberately **not** configurable in YAML (module defaults; available through the C++ API):
 the FINS gateway count (GCT `0x02`), end-code masks (only exact codes), the cross-cycle backoff
-(3 failed cycles, 1 s doubling to 60 s, jitter 0.2) and the first SID.
+(3 failed cycles, 1 s doubling to 60 s, jitter 0.2), the reopen after 3 unanswered cycles and the
+first SID.
 
 **Runtime** (`src/runtime/fins_source_factory.*`): `fins_source_config_from()` /
 `fins_source_options_from()` map a device onto the configuration-independent FINS module (so the
@@ -443,7 +457,7 @@ a `StartupError` (defence in depth).
 
 **Not done in this step:** unifying `IFinsSourceClock` with `modbus::ISourceClock` (it would change
 the Modbus source's public header for no functional gain; left as a refactoring option), a
-Compose demo and a FINS simulator (step 5).
+Compose demo and a FINS simulator (both step 5, §14).
 
 ## 13. Verification and remaining work
 
@@ -466,8 +480,100 @@ versions can differ from CI.
 
 Remaining engineering work:
 
-- Standalone Python FINS/UDP simulator and reproducible process-level end-to-end demonstration.
 - Optional migration of the seven standalone-harness tests to GoogleTest.
 - Hardware validation of routing, node assignment, read limits, register mappings and 32-bit
   word order against authorized CJ2H/CJ2M equipment.
 - Documentation and release verification before declaring production readiness.
+
+## 14. Simulator, demo and process-level validation (step 5)
+
+Step 5 validates the FINS acquisition through a separate simulated PLC process and the complete
+telemetry pipeline (FINS/UDP → gateway → MQTT → subscriber). No gateway code changed in this step.
+
+### 14.1 Components
+
+| Component | Content |
+| --- | --- |
+| `fins-simulator/` | Python standard-library FINS/UDP server (asyncio, no runtime dependency), same structure as the Modbus simulator: settings from `FINS_SIM_*` / flags, JSON or text logs, a deterministic DM model of one press (D29001..D29013, all six gateway data types, both word orders), strict JSON fault scenarios reloadable with SIGHUP, a read-only probe client and a health check doing a real FINS read. README: protocol behavior, register map, scenario format |
+| `fins-simulator/tests/` | pytest, 205 tests: settings, model, request handling (byte-exact against `TEST_VECTORS.md` fixtures A/B), fault scenarios, a Python mirror of the gateway's acceptance rules (§3) checking the fault → diagnostic table, the UDP server, and the simulator as a process (signals, reload, exit codes). CI job `fins-simulator` (with `-X dev -W error`) also builds the image and waits for its health check |
+| `configs/gateway.fins.demo.yaml` | The demo configuration: ten points in two read blocks (D29001+8, D29010+4). GoogleTest `FinsConfig.LoadsTheFinsDemoFile` |
+| `compose.fins.yaml` | Demo: simulator + gateway + Mosquitto; `IEG_FINS_SCENARIO` selects a bundled scenario |
+| `scripts/compose-fins-smoke-test.sh` | CI job `compose-demo-fins`: topics and values, an end code fault loaded at runtime and removed again, a paused (silent) PLC, a simulator container recreated with another IP address, a Mosquitto restart, clean SIGTERM stops of gateway and simulator, no rejected (non-read) command |
+| `scripts/fins/process-integration-test.sh` | The gateway executable, the simulator and Mosquitto as local processes (no Docker, no root), ~80 s; CTest `fins_process_integration` (label `integration;fins`), so the GCC/Clang × Debug/Release jobs and both sanitizer jobs run it. Skips (77) without mosquitto, mosquitto-clients, a C compiler or Python ≥ 3.12 unless `IEG_REQUIRE_INTEGRATION=1` |
+| `scripts/fins/telemetry_check.py` | The payload contract shared by both scripts: `validate` (asset, tag, unit, protocol, quality, null source timestamp, value and JSON type per point), `consistency` (the points of one read come from one simulator tick: heartbeat phase ⇔ running/alarm bits ⇔ motor power; pressure ⇔ cycle time ⇔ ram position; no counter going backwards except after a simulator restart), `fresh`, `silent` |
+
+### 14.2 Simulator behavior and its limits
+
+The simulator answers like the subset of a CJ2 built-in Ethernet port the gateway uses: responses
+mirror the request's route with ICF `0xC0` and the request's SID, come from the FINS port, and
+carry the two-byte end code; unmapped DM words read as 0; requests for another network/node/unit,
+responses and datagrams without a command are not answered; ICF bit `0x01` suppresses the answer;
+an optional fixed response port mimics an Ethernet unit that does not answer to the request's
+port. It is strictly read-only: every command except Memory Area Read of DM words gets a "not
+supported" end code and never changes memory. Its nonzero end codes (`0x0401`, `0x1001`,
+`0x1002`, `0x1101`, `0x1103`, `0x1104`, `0x110B`, `0x110C`) are simulator conventions chosen after
+the W342 end-code groups, not a claim about a device. Requests from the health check's source node
+(`FINS_SIM_HEALTHCHECK_NODE`, automatically 254) are never faulted and never reach the scenario's
+rule counters, so Docker's health probes do not consume a scenario before the gateway starts
+(finding 6). **The simulator is built from the project's
+own protocol notes, so passing against it shows that the gateway implements those notes
+consistently; it is not evidence of interoperability with a real PLC** (§8 items 4–7 stay open).
+
+### 14.3 What the process-level test establishes
+
+| Behavior (design section) | How it is observed |
+| --- | --- |
+| Read planning (§11) | Every request on the wire (simulator request log) is `01 01` for D29001+8 or D29010+4; no other command, no other range, over ~200 requests |
+| SID handling (§3) | SIDs strictly consecutive per simulator run, across retries, faults and a SIGSTOP backlog; every immediate retry carries the next SID |
+| Decoding (§9) | All ten values match the register map; per-read consistency proves bit 0/1/15 extraction, int16 sign and scale, uint32 low-word-first (seen crossing 65535 → 65536), int32 high-word-first with sign, float32 in both word orders |
+| End codes (§4, §11) | End code `0x1103` on one block: exactly its five points stop, each counted with `last_status=0x00001103 diagnostic="fins_end_code_0x1103"`; the other block continues; the source stays `Connected` |
+| Decode failure (§9) | A NaN float32: only that point stops (`decode_non_finite_value`, `last_status=none`) |
+| Malformed responses (§3) | Truncated / trailing bytes: `malformed_response`, not retried, still `Connected`, other reads succeed |
+| Foreign datagrams (§3) | Wrong SID, route, command echo, ICF and sender: each discarded with its own reason, visible in the `Disconnected` detail (`discarded 1 datagram(s), last: sid_mismatch` …), then recovery |
+| Retry (§10) | One lost response and one response later than the timeout are absorbed by the immediate retry: no failed point, no disconnection; duplicated responses are drained |
+| Silent PLC and backoff (§11) | SIGSTOP: `Disconnected` with `timeout`; SIGCONT: the late backlog is discarded, fresh data, `Connected` |
+| PLC restart | A new simulator process on the same port: recovery without gateway restart (UDP needs no reconnect); counters restart, which the consistency check accepts only together with a heartbeat reset |
+| Response port (§5, §8 item 2) | A PLC answering to a fixed port works with `local_port` set to it and times out with an ephemeral port |
+| Node addressing (§5) | A wrong `plc.node` is never answered (`request_ignored reason=destination_mismatch`), nothing is published |
+| Address change behind the host name (§11, reopen) | The gateway polls `fins-plc`; the simulator moves from 127.0.0.1 to 127.0.0.2 and the name follows (test-only `LD_PRELOAD` resolver `scripts/fins/hosts_override.c`, which reads a hosts file on every lookup; no root or namespaces, so it runs on every CI job, sanitizers included): `Disconnected`, then the reopened socket reaches the new address and data flows again. The Compose smoke test does the same with a recreated simulator container that gets another IP address |
+| Pipeline | Every payload over the whole run is valid and consistent; the gateway stops on SIGTERM with exit code 0 |
+
+### 14.4 Findings
+
+1. **Host names were resolved only when the UDP socket was opened (fixed).**
+   `FinsUdpClient::open()` resolves `host`, but `OmronFinsSource` reopened the client only after
+   socket failures, not after timeouts. If the name started pointing to another address while
+   the gateway ran (in Compose: a recreated simulator container gets a new IP address), the
+   gateway polled the old address indefinitely. Fix: the reopen after unanswered cycles (§11).
+   Tests: five `fins_source_tests` cases (four of them fail without the fix), phase 11 of the
+   process-level test and the recreation phase of the Compose smoke test (both fail with the
+   previous gateway binary: no fresh data after the address change).
+2. The `Disconnected` detail names the reason of the last discarded datagram; the process test
+   confirms it for all five kinds of foreign datagram. It is the quickest way to tell a wrong
+   node or port configuration from a silent PLC (RUNBOOK section 13).
+3. The gateway issues exactly two requests per poll for the demo map; fault rules of the
+   simulator that count requests (`every: 2`) therefore always hit the same block. The bundled
+   `malformed.json` uses odd strides, and the simulator README explains it.
+4. All shell scripts under `scripts/` and `bench/` were stored without the executable bit
+   (`100644`) in the repository snapshot used for this step, while CI, other scripts and the docs
+   call them by path: six CI steps, the sanitizer script's prerequisite check and
+   `standalone-check.sh --offline` failed with exit code 126. Every file there with a shebang is
+   now `100755`, and the CI job `scripts` fails if one is committed without it (it also runs
+   shellcheck on all tracked shell scripts). Sourced helpers (`scripts/lib/`) and
+   `scripts/fins/telemetry_check.py` (always run through `python`) have no shebang and stay
+   `100644`.
+5. shellcheck found a quoting bug in `scripts/compose-smoke-test.sh` (MVP 1): f-strings with
+   `data['asset']` inside the single-quoted bash string reached Python as `data[asset]`, so a
+   payload mismatch crashed the validator (`KeyError`/`NameError`) instead of listing the
+   problems. Fixed (double quotes, as in the MVP 2 script).
+6. **Docker health probes consumed the fault scenarios (fixed).** The image's health check is a
+   real FINS read and went through the fault rules: with `IEG_FINS_SCENARIO=misrouted`, the
+   probes during `docker compose up --wait` used up all ten faults before the gateway started, so
+   the gateway saw none, and the periodic probe shifted `count`/`every` sequences at runtime.
+   Requests of the health check node now bypass the rules and their counters (simulator tests
+   `test_health_*`, including the reproduction as a process test).
+7. **The address-change test needed user namespaces (fixed).** Phase 11 first used an
+   unprivileged user and mount namespace for a private `/etc/hosts`, which Ubuntu 24.04 may
+   restrict (AppArmor), so it could have been skipped in CI while the test passed. It now uses a
+   test-only `LD_PRELOAD` resolver and runs unconditionally (under ASan the preloaded library
+   precedes the ASan runtime; only that gateway process sets `verify_asan_link_order=0`).

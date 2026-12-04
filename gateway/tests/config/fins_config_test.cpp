@@ -295,6 +295,37 @@ TEST(FinsConfig, LoadsTheFinsExampleFile)
     EXPECT_EQ(device.points[5].bit, std::optional<std::uint8_t>{15});
 }
 
+// The Compose demo and the process-level test (scripts/fins/process-integration-test.sh) poll the
+// FINS simulator with this file; its points follow fins-simulator/README.md.
+TEST(FinsConfig, LoadsTheFinsDemoFile)
+{
+    const auto config = load_config_file(IEG_FINS_DEMO_CONFIG_PATH);
+    EXPECT_FALSE(config.opcua.has_value());
+    EXPECT_THAT(config.modbus.devices, IsEmpty());
+    ASSERT_THAT(config.fins.devices, SizeIs(1));
+    const auto& device = config.fins.devices[0];
+    EXPECT_EQ(device.source_id, "press03-cj2");
+    EXPECT_EQ(device.host, "fins-simulator");
+    EXPECT_EQ(device.port, 9600);
+    EXPECT_EQ(device.local_port, 0);
+    EXPECT_EQ(device.plc.node, 10);
+    EXPECT_EQ(device.gateway.node, 20);
+    EXPECT_EQ(device.poll_interval, 1000ms);
+    EXPECT_EQ(device.timeout, 500ms);
+    EXPECT_EQ(device.max_gap_words, 0);
+    ASSERT_THAT(device.points, SizeIs(10));
+    // Both word orders, signed and unsigned 32-bit types, and bits 0, 1 and 15 of one word.
+    EXPECT_EQ(device.points[2].dm_address, 29003);
+    EXPECT_EQ(device.points[2].type, FinsDataType::UInt32);
+    EXPECT_EQ(device.points[2].word_order, std::optional{FinsWordOrder::LowWordFirst});
+    EXPECT_EQ(device.points[4].type, FinsDataType::Int32);
+    EXPECT_EQ(device.points[4].word_order, std::optional{FinsWordOrder::HighWordFirst});
+    EXPECT_EQ(device.points[7].dm_address, 29010);
+    EXPECT_EQ(device.points[7].bit, std::optional<std::uint8_t>{15});
+    EXPECT_EQ(device.points[9].type, FinsDataType::Float32);
+    EXPECT_EQ(device.points[9].word_order, std::optional{FinsWordOrder::HighWordFirst});
+}
+
 TEST(FinsConfig, ExistingExamplesHaveNoFinsDevices)
 {
     EXPECT_THAT(load_config_file(IEG_EXAMPLE_CONFIG_PATH).fins.devices, IsEmpty());

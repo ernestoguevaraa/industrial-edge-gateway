@@ -37,8 +37,9 @@ jobs:
         # libmodbus-dev: libmodbus 3.1.10 for the Modbus TCP client (pinned by version check in CMake).
         # libsqlite3-dev: SQLite (>= 3.35) for the persistent message store (MVP 3).
         # mosquitto: broker binary for the MQTT publisher integration tests.
+        # mosquitto-clients: mosquitto_sub/mosquitto_pub for the FINS/UDP process-level test.
         run: |
-          sudo apt-get update && sudo apt-get install -y ninja-build libmbedtls-dev libmodbus-dev libsqlite3-dev mosquitto
+          sudo apt-get update && sudo apt-get install -y ninja-build libmbedtls-dev libmodbus-dev libsqlite3-dev mosquitto mosquitto-clients
           echo "IEG_MOSQUITTO=/usr/sbin/mosquitto" >> "$GITHUB_ENV"
 
       - uses: actions/setup-python@v7
@@ -66,10 +67,21 @@ jobs:
         run: cmake --build build --parallel
 
       - name: Test
-        # 120 s per test: about six times the slowest test (18.6 s). CTest kills the process tree
-        # of a test that times out; the helper processes of the integration tests also die with
-        # their test process (gateway/tests/integration/child_process.hpp).
+        # 120 s per test: about six times the slowest test (18.6 s); fins_process_integration
+        # (about 70 s) has its own TIMEOUT of 300 s, which takes precedence. CTest kills the
+        # process tree of a test that times out; the helper processes of the integration tests
+        # also die with their test process (gateway/tests/integration/child_process.hpp).
+        env:
+          IEG_FINS_TEST_ARTIFACTS: ${{ runner.temp }}/fins-process-test
         run: ctest --test-dir build --output-on-failure --timeout 120
+
+      - name: Upload FINS process-level test logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fins-process-test-${{ matrix.compiler.name }}-${{ matrix.build_type }}
+          path: ${{ runner.temp }}/fins-process-test
+          if-no-files-found: ignore
 
   sanitizers:
     name: sanitizer / ${{ matrix.sanitizer }}
@@ -90,7 +102,7 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          sudo apt-get update && sudo apt-get install -y ninja-build libmbedtls-dev libmodbus-dev libsqlite3-dev mosquitto
+          sudo apt-get update && sudo apt-get install -y ninja-build libmbedtls-dev libmodbus-dev libsqlite3-dev mosquitto mosquitto-clients
           echo "IEG_MOSQUITTO=/usr/sbin/mosquitto" >> "$GITHUB_ENV"
 
       - uses: actions/setup-python@v7
@@ -104,9 +116,21 @@ jobs:
           echo "IEG_SIMULATOR_PYTHON=$RUNNER_TEMP/simvenv/bin/python" >> "$GITHUB_ENV"
 
       - name: Build and test with ${{ matrix.sanitizer }}
-        # Same command as for local reproduction; fails on any sanitizer report, skipped
-        # integration test (prerequisites are checked first) or test over 120 s.
+        # Same command as for local reproduction; fails on any sanitizer report (also in the
+        # gateway processes of the end-to-end and FINS process-level tests), skipped integration
+        # test (prerequisites are checked first) or test over its time limit (120 s; 300 s for
+        # fins_process_integration).
+        env:
+          IEG_FINS_TEST_ARTIFACTS: ${{ runner.temp }}/fins-process-test
         run: scripts/ci/sanitizer-tests.sh ${{ matrix.sanitizer }} build
+
+      - name: Upload FINS process-level test logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fins-process-test-${{ matrix.sanitizer }}
+          path: ${{ runner.temp }}/fins-process-test
+          if-no-files-found: ignore
 
   simulator:
     name: simulator (Python 3.12)
@@ -154,6 +178,46 @@ jobs:
       - name: Build Docker image
         run: docker build -t modbus-simulator:ci modbus-simulator
 
+  fins-simulator:
+    name: FINS simulator (Python 3.12)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        # Standard library only at runtime; pytest for the tests.
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e 'fins-simulator[dev]'
+
+      - name: Test
+        # -X dev with the filterwarnings of fins-simulator/pyproject.toml: leaked sockets and
+        # tasks, un-awaited coroutines and exceptions in __del__ fail the run.
+        working-directory: fins-simulator
+        run: python -X dev -m pytest -v
+
+      - name: Build Docker image and check its health check
+        # The image's HEALTHCHECK performs a real FINS read; wait until Docker reports healthy
+        # (first probe after 10 s), and fail at once if the container stops.
+        run: |
+          docker build -t fins-simulator:ci fins-simulator
+          docker run -d --name fins-sim-ci fins-simulator:ci
+          status=starting
+          for _ in $(seq 1 60); do
+            read -r state status < <(docker inspect -f '{{.State.Status}} {{.State.Health.Status}}' fins-sim-ci)
+            if [ "$status" = healthy ] || [ "$state" != running ]; then break; fi
+            sleep 1
+          done
+          docker logs fins-sim-ci
+          echo "container: $state, health: $status"
+          [ "$status" = healthy ]
+          docker rm -f fins-sim-ci
+
   compose-demo:
     name: Compose demo smoke test
     runs-on: ubuntu-24.04
@@ -182,6 +246,22 @@ jobs:
         # keeps publishing), restarts Mosquitto (both recover) and verifies a clean SIGTERM
         # shutdown (scripts/compose-mvp2-smoke-test.sh).
         run: scripts/compose-mvp2-smoke-test.sh
+
+  compose-demo-fins:
+    name: Compose FINS/UDP demo smoke test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Run FINS Compose smoke test
+        # FINS/UDP PLC simulator + gateway (configs/gateway.fins.demo.yaml) + Mosquitto
+        # (compose.fins.yaml): checks the 10 topics, values, word orders and types; loads an
+        # end-code fault scenario at runtime (SIGHUP) and back; pauses the simulator (silent PLC)
+        # and checks recovery; recreates the simulator with another IP address (the gateway
+        # resolves the name again); restarts Mosquitto; verifies clean SIGTERM shutdowns
+        # (scripts/compose-fins-smoke-test.sh).
+        run: scripts/compose-fins-smoke-test.sh
 
   compose-demo-mvp3:
     name: Compose MVP 3 store-and-forward smoke test
@@ -218,6 +298,37 @@ jobs:
         run: |
           git ls-files '*.cpp' '*.hpp' '*.h' \
             | xargs --no-run-if-empty clang-format-18 --dry-run --Werror
+
+  scripts:
+    name: shell scripts (executable bits, shellcheck)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check executable bits
+        # CI steps, other scripts and the docs call these by path: every tracked file under
+        # scripts/ and bench/ that starts with a shebang must be committed as 100755. Sourced
+        # helpers (scripts/lib/) and scripts run through an interpreter have no shebang.
+        run: |
+          status=0
+          while read -r mode _ _ path; do
+            if [[ "$(head -c 2 "$path")" == '#!' && "$mode" != 100755 ]]; then
+              echo "::error file=$path::has a shebang but is not executable; run: git update-index --chmod=+x $path"
+              status=1
+            fi
+          done < <(git ls-files -s -- scripts bench)
+          exit "$status"
+
+      - name: shellcheck
+        run: |
+          command -v shellcheck >/dev/null || { sudo apt-get update && sudo apt-get install -y shellcheck; }
+          shellcheck --version
+          git ls-files -z '*.sh' | xargs -0 shellcheck -x --severity=warning
+
+      - name: actionlint
+        # Workflow syntax, expressions, job and step keys, action inputs, and shellcheck of every
+        # run: block. The official image, pinned.
+        run: docker run --rm -v "$PWD:/repo" --workdir /repo rhysd/actionlint:1.7.7 -color
 
   clang-tidy:
     name: clang-tidy

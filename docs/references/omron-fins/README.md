@@ -28,7 +28,7 @@ Manual issue numbers are those consulted when these notes were prepared (2026-12
 | Read-only UDP/9600 Python proof of concept | User's CJ2H plant test, separate from repository | Field-observed; actual PLC output and map not included |
 | Last IP octet equals node address | Used by field script | **Deployment assumption only**, not universal |
 | Actual CJ2H/CJ2M DM register meanings | Requires PLC program/register map | **Unknown** |
-| Gateway interoperability, retries and failure behavior | Implemented in MVP 4 (unreleased); tested against in-process fakes only | **Not verified against a real PLC** |
+| Gateway interoperability, retries and failure behavior | Implemented in MVP 4 (unreleased); tested against in-process fakes and, end to end, against the project's Python FINS/UDP simulator (`fins-simulator/`, built from these notes) | **Not verified against a real PLC** |
 
 The field script uses Python's `socket` and `struct`; it assumes the local and remote FINS node numbers are the last octets of their IP addresses. A production implementation must make FINS addresses configurable and validate replies rigorously. Do not include real PLC IPs, a plant-specific register map or a raw field capture in the public repository.
 

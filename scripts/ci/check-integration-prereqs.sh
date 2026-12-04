@@ -3,6 +3,9 @@
 # pass with those tests skipped:
 #   IEG_MOSQUITTO            executable Mosquitto broker binary
 #   IEG_SIMULATOR_PYTHON     Python interpreter with the OPC UA simulator's requirements (asyncua)
+#   mosquitto_sub, mosquitto_pub (or IEG_MOSQUITTO_SUB / IEG_MOSQUITTO_PUB) and Python >= 3.12
+#                            (IEG_PYTHON, default python3): the FINS/UDP process-level test
+#                            (scripts/fins/process-integration-test.sh)
 #   IEG_REQUIRE_INTEGRATION  must be 1: the tests then fail instead of skipping (CTest lists a
 #                            GTEST_SKIP as "Skipped" but still reports success and exits 0)
 # Run by CI before the build. Local development does not need it; without IEG_REQUIRE_INTEGRATION
@@ -29,6 +32,22 @@ elif ! "$IEG_SIMULATOR_PYTHON" -c 'import asyncua' >/dev/null 2>&1; then
     error "IEG_SIMULATOR_PYTHON=$IEG_SIMULATOR_PYTHON cannot import asyncua (simulator requirements)"
 else
     echo "ok: IEG_SIMULATOR_PYTHON=$IEG_SIMULATOR_PYTHON"
+fi
+
+for client in sub pub; do
+    variable="IEG_MOSQUITTO_${client^^}"
+    path="${!variable:-$(command -v "mosquitto_$client" || true)}"
+    if [[ -z "$path" || ! -x "$path" ]]; then
+        error "mosquitto_$client not found (install mosquitto-clients or set $variable)"
+    else
+        echo "ok: mosquitto_$client=$path"
+    fi
+done
+
+if ! "${IEG_PYTHON:-python3}" -c 'import sys; sys.exit(sys.version_info < (3, 12))' >/dev/null 2>&1; then
+    error "${IEG_PYTHON:-python3} is not Python >= 3.12 (FINS simulator; set IEG_PYTHON)"
+else
+    echo "ok: ${IEG_PYTHON:-python3} is Python >= 3.12"
 fi
 
 if [[ "${IEG_REQUIRE_INTEGRATION:-}" != "1" ]]; then

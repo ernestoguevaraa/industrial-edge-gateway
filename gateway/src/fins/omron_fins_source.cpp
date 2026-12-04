@@ -150,15 +150,23 @@ private:
     {
         CycleOutcome outcome{CycleOutcome::Completed};
         bool any_success{false};
+        // The PLC answered at least one request (success, end code or malformed response).
+        bool any_answer{false};
     };
 
     void run_loop(const std::stop_token& stop)
     {
         std::unique_ptr<IFinsClient> client;
         unsigned failed_cycles = 0;
+        unsigned unanswered_cycles = 0;
         grid_ = clock_->now();
         while (!stop.stop_requested()) {
             bool failed = true;
+            if (client && client->is_open() && reopen_due(unanswered_cycles)) {
+                // The PLC has not answered for a while: open a new socket, which resolves the
+                // host name again, in case the PLC now has another address behind that name.
+                client->close();
+            }
             if (prepare_client(client)) {
                 const auto result = run_cycle(*client, stop);
                 if (result.outcome == CycleOutcome::Stopped) {
@@ -168,6 +176,11 @@ private:
                     client->close(); // reopened (Connecting) before the next cycle
                 }
                 failed = !result.any_success;
+                if (result.any_answer) {
+                    unanswered_cycles = 0;
+                } else if (result.outcome == CycleOutcome::Unreachable) {
+                    ++unanswered_cycles;
+                }
             }
             failed_cycles = failed ? failed_cycles + 1 : 0;
             if (!wait_next_cycle(failed_cycles, stop)) {
@@ -177,6 +190,14 @@ private:
         if (client) {
             client->close(); // deliberate stop: no Disconnected status
         }
+    }
+
+    // True when enough consecutive cycles ended without any answer from the PLC that the client
+    // is reopened before the next one (FinsSourceOptions::reopen_after_unanswered_cycles).
+    [[nodiscard]] bool reopen_due(unsigned unanswered_cycles) const noexcept
+    {
+        const auto threshold = options_.reopen_after_unanswered_cycles;
+        return threshold > 0 && unanswered_cycles >= threshold;
     }
 
     // Creates the client if needed and opens it if it is closed.
@@ -235,6 +256,7 @@ private:
             }
             if (read.result.ok()) {
                 result.any_success = true;
+                result.any_answer = true;
                 report(ConnectionState::Connected, "");
                 emit_decoded(block);
                 continue;
@@ -242,6 +264,7 @@ private:
             const FinsError& error = read.result.error();
             const auto failure = classify_failure(error, options_.retry).failure_class;
             if (failure == FailureClass::PlcReported || failure == FailureClass::Protocol) {
+                result.any_answer = true;
                 report(ConnectionState::Connected, ""); // the PLC did answer
                 emit_failure(block, error);
                 continue;

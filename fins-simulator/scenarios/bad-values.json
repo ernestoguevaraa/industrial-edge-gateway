@@ -1,0 +1,4 @@
+{
+  "description": "cycle_time (D29005..D29006, float32 low word first) holds a NaN; every other point is unaffected",
+  "memory": {"29005": ["0x0000", "0x7FC0"]}
+}

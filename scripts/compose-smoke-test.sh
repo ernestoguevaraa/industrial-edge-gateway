@@ -141,15 +141,15 @@ for line in sys.stdin:
         continue
     asset, tag, unit = expected[topic]
     if (data["asset"], data["tag"], data["unit"]) != (asset, tag, unit):
-        errors.append(f"{topic}: unexpected asset/tag/unit {data['asset']}/{data['tag']}/{data['unit']}")
+        errors.append(f"{topic}: unexpected asset/tag/unit {data["asset"]}/{data["tag"]}/{data["unit"]}")
     if data["protocol"] != "opcua":
-        errors.append(f"{topic}: protocol {data['protocol']!r}")
+        errors.append(f"{topic}: protocol {data["protocol"]!r}")
     if data["quality"] not in ("GOOD", "UNCERTAIN", "BAD"):
-        errors.append(f"{topic}: quality {data['quality']!r}")
+        errors.append(f"{topic}: quality {data["quality"]!r}")
     if not isinstance(data["edge_timestamp"], str) or not data["edge_timestamp"].endswith("Z"):
-        errors.append(f"{topic}: edge_timestamp {data['edge_timestamp']!r}")
+        errors.append(f"{topic}: edge_timestamp {data["edge_timestamp"]!r}")
     if data["source_timestamp"] is not None and not isinstance(data["source_timestamp"], str):
-        errors.append(f"{topic}: source_timestamp {data['source_timestamp']!r}")
+        errors.append(f"{topic}: source_timestamp {data["source_timestamp"]!r}")
 if seen != set(expected):
     errors.append(f"topic set mismatch: unexpected {sorted(seen - set(expected))}, "
                   f"missing {sorted(set(expected) - seen)}")

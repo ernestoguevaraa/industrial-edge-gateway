@@ -1,0 +1,10 @@
+{
+  "description": "Responses the gateway must not attribute (wrong SID, route, command echo, ICF or sender), one kind after another",
+  "faults": [
+    {"name": "sid", "type": "wrong_sid", "count": 2},
+    {"name": "route", "type": "wrong_route", "count": 2},
+    {"name": "command", "type": "wrong_command", "count": 2},
+    {"name": "icf", "type": "not_response", "count": 2},
+    {"name": "sender", "type": "wrong_sender", "count": 2}
+  ]
+}

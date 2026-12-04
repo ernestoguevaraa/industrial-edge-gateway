@@ -1,0 +1,6 @@
+{
+  "description": "PLC silent from 20 s to 50 s after the scenario was (re)loaded, then answering again",
+  "faults": [
+    {"name": "offline", "type": "drop", "after_s": 20, "until_s": 50}
+  ]
+}

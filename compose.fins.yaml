@@ -1,0 +1,83 @@
+# MVP 4 demo stack: Omron FINS/UDP PLC simulator -> C++20 edge gateway (FINS-only configuration)
+# -> Eclipse Mosquitto.
+#
+# The gateway polls the simulator's DM words (configs/gateway.fins.demo.yaml, register map in
+# fins-simulator/README.md) with read-only Memory Area Read requests and publishes them with
+# "protocol": "fins_udp". Mosquitto is reused unchanged from compose.yaml (extends). The gateway
+# service is declared in full instead: extending compose.yaml's would inherit its dependency on
+# the OPC UA plant simulator, which this stack does not run.
+#
+# DEMO ONLY, not a production security configuration: anonymous MQTT without TLS, and FINS/UDP,
+# which is plaintext and unauthenticated by design. Host ports are published on 127.0.0.1 only
+# and are the same defaults as the other demos' MQTT port, so run one demo at a time (or set
+# IEG_*_HOST_PORT).
+#
+#   docker compose -f compose.fins.yaml up --build -d --wait
+#   docker compose -f compose.fins.yaml exec mosquitto mosquitto_sub -t 'industrial/#' -v
+#   docker compose -f compose.fins.yaml logs -f edge-gateway fins-simulator
+#   docker compose -f compose.fins.yaml down
+#
+# Fault injection (fins-simulator/README.md, "Fault scenarios"). Start the whole stack with a
+# bundled scenario:
+#
+#   IEG_FINS_SCENARIO=end-codes docker compose -f compose.fins.yaml up --build -d --wait
+#
+# or change the faults of the running simulator without restarting anything: copy a scenario over
+# the active file and reload it (SIGHUP); the running gateway reacts and recovers on its own:
+#
+#   docker compose -f compose.fins.yaml cp fins-simulator/scenarios/end-codes.json \
+#       fins-simulator:/etc/fins-simulator/scenarios/none.json
+#   docker compose -f compose.fins.yaml kill -s HUP fins-simulator
+#
+# A silent PLC: `docker compose -f compose.fins.yaml pause fins-simulator` (then `unpause`).
+#
+# Recreating only the simulator (e.g. `IEG_FINS_SCENARIO=end-codes docker compose -f
+# compose.fins.yaml up -d fins-simulator`) usually gives it another IP address: the running
+# gateway notices that the PLC no longer answers, reopens its socket after three unanswered
+# polls, resolves "fins-simulator" again and recovers within a few seconds.
+name: industrial-edge-gateway-fins
+
+services:
+  mosquitto:
+    extends:
+      file: compose.yaml
+      service: mosquitto
+
+  fins-simulator:
+    build: ./fins-simulator
+    image: ieg/fins-simulator:mvp4
+    environment:
+      # A bundled scenario (fins-simulator/scenarios/<name>.json); "none" = no faults.
+      FINS_SIM_SCENARIO: /etc/fins-simulator/scenarios/${IEG_FINS_SCENARIO:-none}.json
+      FINS_SIM_SUMMARY_S: "30"
+    ports:
+      - "127.0.0.1:${IEG_FINS_HOST_PORT:-9600}:9600/udp" # optional: read with any FINS client
+    healthcheck:
+      # Test inherited from the image (a real FINS read of D0); only the timing is tuned here.
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 30s
+      start_interval: 1s
+
+  edge-gateway:
+    build:
+      context: .
+      dockerfile: docker/gateway/Dockerfile
+    # Own tag, so the demos never overwrite each other's gateway image (same Dockerfile and
+    # sources).
+    image: ieg/edge-gateway:mvp4
+    command: ["/etc/ieg/gateway.yaml"]
+    volumes:
+      # Edit it and run `docker compose -f compose.fins.yaml restart edge-gateway`; no rebuild.
+      - ./configs/gateway.fins.demo.yaml:/etc/ieg/gateway.yaml:ro
+    environment:
+      IEG_LOG_LEVEL: info
+    depends_on:
+      # Only reduces startup noise: the gateway polls and reconnects on its own.
+      fins-simulator:
+        condition: service_healthy
+      mosquitto:
+        condition: service_healthy
+    # Bounded shutdown: queue drain, at most one FINS request timeout, MQTT teardown.
+    stop_grace_period: 15s

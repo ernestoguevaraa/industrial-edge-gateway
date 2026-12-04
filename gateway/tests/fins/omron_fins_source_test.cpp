@@ -6,6 +6,7 @@
 #include "fins/fins_test_harness.hpp"
 #include "ieg/fins/omron_fins_source.hpp"
 
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cstdint>
@@ -13,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -531,6 +533,114 @@ FINS_TEST(OmronFinsSource, ConsecutiveFailedCyclesBackOff)
     CHECK_SAME(h.recorder.states().back(), ConnectionState::Connected);
 }
 
+// ---- Reopen after unanswered cycles (a PLC that moved to another address behind its host name)
+
+FINS_TEST(OmronFinsSource, UnansweredCyclesReopenTheClientUntilThePlcAnswers)
+{
+    // FinsUdpClient::open() resolves the host name: once the PLC has not answered for
+    // reopen_after_unanswered_cycles cycles, every further cycle starts with a new socket until
+    // the PLC answers again.
+    Harness h;
+    auto options = test_options();
+    options.reopen_after_unanswered_cycles = 2;
+    h.device.set_unreachable(true);
+    h.start(config_with({point("a", 100)}), options);
+    REQUIRE(h.wait_cycles(1));
+    for (std::size_t cycle = 2; cycle <= 4; ++cycle) {
+        h.next_cycle();
+        REQUIRE(h.wait_cycles(cycle));
+    }
+    // Cycles 1 and 2 use the first socket; cycles 3 and 4 each start with a reopen.
+    CHECK_EQ(h.device.opens(), 3);
+    CHECK_EQ(h.device.closes(), 2);
+    h.device.set_unreachable(false);
+    h.next_cycle();
+    REQUIRE(h.wait_cycles(5)); // reopened once more, and the PLC answers
+    h.next_cycle();
+    REQUIRE(h.wait_cycles(6)); // the PLC answered in the previous cycle: no reopen
+    CHECK_EQ(h.device.opens(), 4);
+    CHECK_EQ(h.device.closes(), 3);
+    CHECK_SAME(h.recorder.states(), (std::vector<ConnectionState>{
+                                        ConnectionState::Connecting, ConnectionState::Disconnected,
+                                        ConnectionState::Connecting, ConnectionState::Disconnected,
+                                        ConnectionState::Connecting, ConnectionState::Disconnected,
+                                        ConnectionState::Connecting, ConnectionState::Connected}));
+    CHECK_SAME(h.recorder.updates().back().quality, DataQuality::Good);
+}
+
+FINS_TEST(OmronFinsSource, AnyAnswerResetsTheUnansweredCountAndEndCodesNeverReopen)
+{
+    // End codes are answers from the PLC at its current address: however many failed cycles they
+    // cause, the socket is kept. An answer also restarts the count of unanswered cycles.
+    Harness h;
+    auto options = test_options();
+    options.reopen_after_unanswered_cycles = 2;
+    h.device.set_unreachable(true);
+    h.start(config_with({point("a", 100)}), options); // cycle 1: unanswered (1)
+    REQUIRE(h.wait_cycles(1));
+    h.device.set_unreachable(false);
+    for (std::size_t cycle = 2; cycle <= 5; ++cycle) { // cycles 2-5: end codes, answered
+        h.device.push_fault(FinsErrorKind::EndCode, 0x1103);
+        h.next_cycle();
+        REQUIRE(h.wait_cycles(cycle));
+    }
+    h.device.set_unreachable(true);
+    h.next_cycle();
+    REQUIRE(h.wait_cycles(6)); // unanswered (1)
+    CHECK_EQ(h.device.opens(), 1);
+    h.next_cycle();
+    REQUIRE(h.wait_cycles(7)); // unanswered (2)
+    CHECK_EQ(h.device.opens(), 1);
+    h.next_cycle();
+    REQUIRE(h.wait_cycles(8)); // reopened first
+    CHECK_EQ(h.device.opens(), 2);
+}
+
+FINS_TEST(OmronFinsSource, ReopenAfterUnansweredCyclesCanBeDisabled)
+{
+    Harness h;
+    auto options = test_options();
+    options.reopen_after_unanswered_cycles = 0;
+    h.device.set_unreachable(true);
+    h.start(config_with({point("a", 100)}), options);
+    REQUIRE(h.wait_cycles(1));
+    for (std::size_t cycle = 2; cycle <= 6; ++cycle) {
+        h.next_cycle();
+        REQUIRE(h.wait_cycles(cycle));
+    }
+    CHECK_EQ(h.device.opens(), 1);
+    CHECK_EQ(h.device.closes(), 0);
+    CHECK_SAME(h.recorder.states(), (std::vector<ConnectionState>{ConnectionState::Connecting,
+                                                                  ConnectionState::Disconnected}));
+}
+
+FINS_TEST(OmronFinsSource, FailedReopenIsReportedAndRetriedNextCycle)
+{
+    // E.g. the host name does not resolve while the PLC is being replaced.
+    Harness h;
+    auto options = test_options();
+    options.reopen_after_unanswered_cycles = 1;
+    h.device.set_unreachable(true);
+    h.start(config_with({point("a", 100)}), options);
+    REQUIRE(h.wait_cycles(1)); // unanswered
+    const auto requests_before = h.device.requests().size();
+    h.device.fail_next_opens(1);
+    h.next_cycle();
+    REQUIRE(h.wait_cycles(2)); // reopen fails: nothing is sent
+    CHECK_EQ(h.device.requests().size(), requests_before);
+    const auto statuses = h.recorder.statuses();
+    REQUIRE(statuses.size() == 4);
+    CHECK_SAME(statuses[2].state, ConnectionState::Connecting);
+    CHECK_SAME(statuses[3].state, ConnectionState::Disconnected);
+    CHECK_SAME(statuses[3].detail, std::string{"socket_error: fake open failure"});
+    h.device.set_unreachable(false);
+    h.next_cycle();
+    REQUIRE(h.wait_cycles(3)); // opened again, the PLC answers
+    CHECK_EQ(h.device.opens(), 3);
+    CHECK_SAME(h.recorder.states().back(), ConnectionState::Connected);
+    CHECK_SAME(h.recorder.updates().back().quality, DataQuality::Good);
+}
+
 FINS_TEST(OmronFinsSource, PartialFailureIsNotAFailedCycle)
 {
     // Every cycle one block reports an end code while the other succeeds: no backoff.
@@ -589,6 +699,72 @@ FINS_TEST(OmronFinsSource, PollsAFakePlcOverUdp)
     CHECK_EQ(requests[0].size(), kDmReadRequestSize); // one block D29001..D29002
     CHECK_EQ(requests[0][17], 2);
     CHECK(requests[0][9] != requests[1][9]); // a new SID per request
+}
+
+// FinsUdpClient that counts open() calls: the real socket path, observable.
+class CountingUdpClient final : public IFinsClient
+{
+public:
+    CountingUdpClient(FinsUdpClientOptions options, std::atomic<int>& opens)
+        : inner_(std::move(options)), opens_(opens)
+    {}
+
+    [[nodiscard]] OpenResult open() override
+    {
+        ++opens_;
+        return inner_.open();
+    }
+    [[nodiscard]] bool is_open() const noexcept override { return inner_.is_open(); }
+    [[nodiscard]] DmReadResult read_dm_words(std::uint16_t start,
+                                             std::span<std::uint16_t> out) override
+    {
+        return inner_.read_dm_words(start, out);
+    }
+    void close() noexcept override { inner_.close(); }
+
+private:
+    FinsUdpClient inner_;
+    std::atomic<int>& opens_;
+};
+
+FINS_TEST(OmronFinsSource, ReopensTheUdpSocketAfterUnansweredCyclesAndRecovers)
+{
+    using ieg::fins::testing::Bytes;
+    std::atomic<int> received{0};
+    // Silent for the first cycle (the request and its immediate retry), then answering.
+    const ieg::fins::testing::FakeFinsPeer peer([&](const Bytes& request) {
+        if (++received <= 2) {
+            return std::vector<ieg::fins::testing::PeerReply>{};
+        }
+        return std::vector<ieg::fins::testing::PeerReply>{
+            {.bytes = ieg::fins::testing::make_response(request, 0x0000,
+                                                        ieg::fins::testing::word_bytes({0x2A}))}};
+    });
+    auto config = config_with({point("a", 29'001)});
+    config.client.port = peer.port();
+    config.client.timeout = 200ms;
+    config.poll_interval = 300ms;
+    auto options = test_options();
+    options.reopen_after_unanswered_cycles = 1;
+    std::atomic<int> opens{0};
+    SourceRecorder recorder;
+    OmronFinsSource source(
+        config,
+        [&]() -> std::unique_ptr<IFinsClient> {
+            return std::make_unique<CountingUdpClient>(config.client, opens);
+        },
+        options); // steady clock
+    source.start(items_for(config), recorder.callbacks());
+    REQUIRE(recorder.wait_for_updates(2)); // the failed cycle's update, then a value
+    source.stop();
+    const auto updates = recorder.updates();
+    CHECK_SAME(updates[0].diagnostic, std::string{"timeout"});
+    CHECK_SAME(updates[1].value, std::optional<TelemetryValue>{std::uint64_t{0x2A}});
+    // The first socket (request and retry, unanswered), then the reopened one that got the answer.
+    CHECK(opens.load() >= 2);
+    const auto ports = peer.request_source_ports();
+    REQUIRE(ports.size() >= 3);
+    CHECK_EQ(ports[0], ports[1]);
 }
 
 } // namespace

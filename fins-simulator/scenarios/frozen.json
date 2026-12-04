@@ -1,0 +1,4 @@
+{
+  "description": "PLC program stopped: the PLC keeps answering, but the DM values no longer change",
+  "freeze": true
+}

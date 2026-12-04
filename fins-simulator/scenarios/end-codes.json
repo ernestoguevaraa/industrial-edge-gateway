@@ -1,0 +1,6 @@
+{
+  "description": "Reads touching D29010..D29013 fail with end code 0x1103; the other block reads normally",
+  "faults": [
+    {"name": "status-block", "type": "end_code", "end_code": "0x1103", "dm_start": 29010, "dm_end": 29013}
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "description": "Unreliable network: every 3rd response lost, every 5th duplicated, every 7th late (600 ms)",
+  "faults": [
+    {"name": "lost", "type": "drop", "every": 3},
+    {"name": "duplicated", "type": "duplicate", "every": 5},
+    {"name": "late", "type": "delay", "delay_ms": 600, "every": 7}
+  ]
+}

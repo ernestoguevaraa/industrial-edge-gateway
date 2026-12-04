@@ -1,9 +1,10 @@
-# Runbook — Industrial Edge Gateway (MVP 1–3)
+# Runbook — Industrial Edge Gateway (MVP 1–3, MVP 4 in progress)
 
 ## 1. Purpose
 
 This runbook describes how to build, start, verify and troubleshoot the MVP 1 environment, the
-MVP 2 mixed demo (section 17) and store-and-forward (MVP 3, section 18).
+MVP 2 mixed demo (section 17), store-and-forward (MVP 3, section 18) and the Omron FINS/UDP demo,
+simulator and process-level test (MVP 4, in progress, section 19).
 
 MVP 1 data path:
 
@@ -457,6 +458,14 @@ points never have a source timestamp.
 
 Stopping the gateway can take up to one FINS request timeout (`timeout_ms`) per device.
 
+The FINS host name is resolved whenever the source opens its UDP socket: at start, after a socket
+error, and before every poll once three consecutive polls got no answer at all (timeouts or send
+failures; an end code or a malformed response counts as an answer). A PLC whose name starts
+pointing to another address (a replaced device, a recreated container) is therefore found again
+after three unanswered polls plus the first backoff delay, with a `Connecting` transition per
+attempt. With host names, each attempt includes a DNS lookup, which has no guaranteed upper
+bound; numeric addresses avoid it.
+
 ## 14. Shutdown
 
 Stop and remove the demo (containers and network):
@@ -845,3 +854,92 @@ replayed messages.
   messages are refused until it drains.
 - `enabled: false` leaves the file untouched; its backlog is published when persistence is
   enabled again with the same `path`.
+
+## 19. MVP 4 FINS/UDP Demo and Simulator
+
+In progress, unreleased (docs/MVP4_FINS_DESIGN.md §14). The FINS/UDP PLC simulator
+([fins-simulator/README.md](../fins-simulator/README.md)) is a Python standard-library process
+that answers Memory Area Read (`01 01`) of DM words like a CJ2 CPU's Ethernet port, with a
+deterministic register map and injectable faults. It is a test tool built from the project's
+protocol notes, not evidence of interoperability with a real PLC.
+
+### 19.1 Demo
+
+```bash
+docker compose -f compose.fins.yaml up --build -d --wait
+docker compose -f compose.fins.yaml exec mosquitto mosquitto_sub -t 'industrial/#' -v
+docker compose -f compose.fins.yaml logs -f edge-gateway fins-simulator
+docker compose -f compose.fins.yaml down
+```
+
+Ten topics under `industrial/site01/line01/press03/` arrive every second
+(`configs/gateway.fins.demo.yaml`; values in fins-simulator/README.md, "Register map"). Expected
+gateway log lines:
+
+```text
+info [runtime] event=source_started source_id=press03-cj2 protocol=fins_udp target=fins-simulator:9600 items=10
+info [runtime] event=connection_state component=fins_udp source_id=press03-cj2 target=fins-simulator:9600 state=Connected detail="" transitions=1
+```
+
+Read the simulator directly (host port 9600/udp, or `IEG_FINS_HOST_PORT`), with the bundled
+read-only probe:
+
+```bash
+cd fins-simulator && python -m fins_simulator.client --port 9600 29001 8
+```
+
+### 19.2 Fault injection
+
+Start the whole stack with a bundled scenario (`fins-simulator/scenarios/`):
+
+```bash
+IEG_FINS_SCENARIO=end-codes docker compose -f compose.fins.yaml up --build -d --wait
+```
+
+or change the running simulator's faults without restarting anything (SIGHUP reloads the
+scenario file):
+
+```bash
+docker compose -f compose.fins.yaml cp fins-simulator/scenarios/misrouted.json \
+    fins-simulator:/etc/fins-simulator/scenarios/none.json
+docker compose -f compose.fins.yaml kill -s HUP fins-simulator
+docker compose -f compose.fins.yaml logs fins-simulator | grep -E 'scenario_loaded|fault_injected'
+```
+
+Copy `none.json` the same way to remove the faults. A silent PLC: `docker compose -f
+compose.fins.yaml pause fins-simulator` (`unpause` to resume). A recreated simulator usually gets
+another IP address; the running gateway resolves the name again after three unanswered polls
+(section 13, "Omron FINS/UDP device not delivering data").
+
+| Scenario | Gateway log |
+|---|---|
+| `end-codes.json` | `event=no_value_updates ... tag=heartbeat ... last_status=0x00001103 diagnostic="fins_end_code_0x1103"` for the five points of D29010..D29013; the source stays `Connected` |
+| `bad-values.json` | `no_value_updates ... tag=cycle_time ... diagnostic="decode_non_finite_value"` |
+| `malformed.json` | `no_value_updates ... diagnostic="malformed_response"` now and then |
+| `misrouted.json` | `state=Disconnected detail="timeout: ...; discarded 1 datagram(s), last: sid_mismatch"`, then `Connected` |
+| `plc-offline.json` / `pause` | `state=Disconnected detail="timeout: ..."`, backoff, then `Connected` |
+| `lossy-network.json` | mostly nothing: the immediate retry absorbs single losses; occasional `timeout` |
+| `frozen.json` | nothing: the PLC answers, values stop changing (still `GOOD`) |
+
+### 19.3 Process-level test (no Docker)
+
+`scripts/fins/process-integration-test.sh` runs the gateway executable, the simulator and
+Mosquitto as local processes on 127.0.0.1 and checks, in about 70 s: the published values
+(including per-read consistency of word orders, signs, scales and bits), every fault family, a
+silent PLC (SIGSTOP/SIGCONT), a PLC restart, a fixed response port with and without
+`local_port`, a wrong PLC node, a PLC whose host name moves to another address (the gateway
+resolves names through a test-only `LD_PRELOAD` library, `scripts/fins/hosts_override.c`, built
+with `cc` by the test; no root needed), that
+only Memory Area Read requests of the two planned blocks were sent with consecutive SIDs, and a
+clean SIGTERM stop. It is also the CTest test
+`fins_process_integration` (label `integration;fins`).
+
+```bash
+sudo apt-get install -y mosquitto mosquitto-clients     # broker and mosquitto_sub/pub
+scripts/fins/process-integration-test.sh build/gateway/gateway
+IEG_FINS_TEST_ARTIFACTS=/tmp/fins-test scripts/fins/process-integration-test.sh   # keep logs
+```
+
+Without mosquitto, mosquitto_sub/mosquitto_pub, a C compiler or Python ≥ 3.12 it skips (exit code 77;
+`IEG_REQUIRE_INTEGRATION=1` makes it fail instead). `scripts/compose-fins-smoke-test.sh` checks the
+Compose demo the same way (it needs Docker only).
