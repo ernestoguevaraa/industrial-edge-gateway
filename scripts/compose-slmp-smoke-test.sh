@@ -14,8 +14,9 @@
 #   3. exactly the 9 SLMP topics arrive and every payload matches the simulator's register map
 #      (asset/tag/unit, "protocol": "slmp_tcp", GOOD, "source_timestamp": null, values and JSON
 #      types);
-#   4. after a restart of the simulator (a clean SIGTERM stop), the same gateway process
-#      reconnects and publishes fresh, valid data, and the simulator is healthy again;
+#   4. after a restart of the simulator (a clean SIGTERM stop; it is started again only once the
+#      gateway has reported it Disconnected), the same gateway process reconnects and publishes
+#      fresh, valid data, and the simulator is healthy again;
 #   5. the gateway container stops on SIGTERM with exit code 0 within the grace period.
 set -euo pipefail
 
@@ -27,6 +28,7 @@ readonly PROJECT="${IEG_SMOKE_PROJECT:-ieg-smoke-slmp}"
 readonly TOPIC_TIMEOUT_S=90 # safety bound for the subscriber; it is stopped explicitly
 readonly STOP_GRACE_S=15
 readonly RECOVERY_TIMEOUT_S=60 # bound for reconnect + fresh telemetry after the restart
+readonly DISCONNECT_TIMEOUT_S=30 # bound for the gateway to report the stopped simulator
 readonly HEALTH_TIMEOUT_S=60
 readonly ALL_TAGS=(state temperature bottle_count fill_volume running alarm line_speed_delta
     nozzle_pressure heartbeat)
@@ -170,7 +172,18 @@ require_log "$(compose logs --no-color edge-gateway)" \
 echo "==> restarting slmp-simulator: the gateway must reconnect and publish fresh data"
 start_subscriber "$work/restart.txt"
 before="$(utc_now)"
-compose restart slmp-simulator >/dev/null
+# Stop, wait for Disconnected, then start: with `compose restart` the simulator can be back before
+# the next poll, and the gateway then reconnects within that poll without ever being Disconnected
+# (a connection closed between polls is not a failure; see docs/MVP5_SLMP_DESIGN.md).
+compose stop slmp-simulator >/dev/null
+deadline=$((SECONDS + DISCONNECT_TIMEOUT_S))
+until grep -Eq 'component=slmp_tcp source_id=line2-fx5u .*state=Disconnected' \
+    <<<"$(compose logs --no-color --since "$before" edge-gateway)"; do
+    ((SECONDS < deadline)) || fail "gateway did not report the stopped simulator as Disconnected"
+    sleep 0.5
+done
+echo "    gateway reported the simulator as Disconnected"
+compose start slmp-simulator >/dev/null
 since="$(utc_now)"
 deadline=$((SECONDS + RECOVERY_TIMEOUT_S))
 until validate fresh "$since" "${ALL_TAGS[@]}" <"$work/restart.txt" >"$work/fresh.txt" 2>&1; do
