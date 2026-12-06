@@ -1,0 +1,97 @@
+# Omron FINS/UDP demo configuration (MVP 4 demo, compose.fins.yaml).
+#
+# One FINS/UDP device: the deterministic PLC simulator (fins-simulator/README.md documents the
+# DM register map and the values these points read). Read-only: the gateway only sends Memory
+# Area Read (01 01) requests for DM words.
+#
+# DEMO ONLY, not a production security configuration: anonymous MQTT without TLS, and FINS/UDP,
+# which is plaintext and unauthenticated by design. For a real PLC start from
+# configs/gateway.fins.example.yaml and take node numbers, DM addresses, word orders and the
+# polling rate from the PLC's settings and register map.
+#
+# The points form two Memory Area Read blocks per poll (max_gap_words 0, D29009 is not read):
+# D29001..D29008 (8 words) and D29010..D29013 (4 words).
+
+mqtt:
+  host: "mosquitto"
+  port: 1883
+  qos: 1
+  topic_prefix: "industrial"
+  client_id: "ieg-gateway-fins-demo"
+
+fins:
+  devices:
+    - source_id: "press03-cj2"
+      host: "fins-simulator"        # Compose service name, resolved to IPv4
+      port: 9600
+      local_port: 0                 # ephemeral: the simulator answers to the request's port
+      plc:
+        node: 10                    # FINS_SIM_NODE of the simulator
+      gateway:
+        node: 20
+      poll_interval_ms: 1000
+      timeout_ms: 500
+      retry:
+        max_attempts: 2             # one immediate retry after a timeout
+        retry_delay_ms: 100
+      points:
+        # Block 1: D29001..D29008.
+        - asset: "site01.line01.press03"
+          tag: "state"
+          unit: ""
+          dm_address: 29001         # 0 idle, 1 running, 2 alarm
+          type: uint16
+        - asset: "site01.line01.press03"
+          tag: "pressure"
+          unit: "bar"
+          dm_address: 29002         # raw 1500..1545 -> 150.0..154.5 bar; -8 -> -0.8 bar stopped
+          type: int16
+          scale: 0.1
+        - asset: "site01.line01.press03"
+          tag: "production_count"
+          unit: "units"
+          dm_address: 29003         # D29003..D29004, starts at 65530
+          type: uint32
+          word_order: low_word_first
+        - asset: "site01.line01.press03"
+          tag: "cycle_time"
+          unit: "s"
+          dm_address: 29005         # D29005..D29006
+          type: float32
+          word_order: low_word_first
+        - asset: "site01.line01.press03"
+          tag: "ram_position"
+          unit: "um"
+          dm_address: 29007         # D29007..D29008, -120000..-102500
+          type: int32
+          word_order: high_word_first
+        # Block 2: D29010..D29013.
+        - asset: "site01.line01.press03"
+          tag: "running"
+          unit: ""
+          dm_address: 29010
+          type: bool
+          bit: 0
+        - asset: "site01.line01.press03"
+          tag: "door_closed"
+          unit: ""
+          dm_address: 29010
+          type: bool
+          bit: 1
+        - asset: "site01.line01.press03"
+          tag: "alarm"
+          unit: ""
+          dm_address: 29010
+          type: bool
+          bit: 15
+        - asset: "site01.line01.press03"
+          tag: "heartbeat"
+          unit: ""
+          dm_address: 29011         # +1 per simulator tick
+          type: uint16
+        - asset: "site01.line01.press03"
+          tag: "motor_power"
+          unit: "kW"
+          dm_address: 29012         # D29012..D29013
+          type: float32
+          word_order: high_word_first

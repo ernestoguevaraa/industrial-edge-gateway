@@ -215,6 +215,39 @@ persistence (except `compose.persistence.yaml`), ports published on 127.0.0.1 on
 hardened production deployment.
 See [docs/RUNBOOK.md](docs/RUNBOOK.md) for verification, failure tests and troubleshooting.
 
+### MVP 4 FINS/UDP demo (in progress, unreleased)
+
+`compose.fins.yaml` runs the gateway with
+[configs/gateway.fins.demo.yaml](configs/gateway.fins.demo.yaml) against a deterministic Omron
+FINS/UDP PLC simulator ([fins-simulator/](fins-simulator/README.md)): ten DM points of a
+simulated press under `industrial/site01/line01/press03/`, read with Memory Area Read (`01 01`)
+only. The simulator can inject faults (end codes, lost, late, duplicated or misrouted responses,
+malformed responses, NaN values) without a restart. It uses the same MQTT host port as the other
+demos.
+
+```bash
+docker compose -f compose.fins.yaml up --build -d --wait
+docker compose -f compose.fins.yaml exec mosquitto mosquitto_sub -t 'industrial/#' -v
+docker compose -f compose.fins.yaml cp fins-simulator/scenarios/end-codes.json \
+    fins-simulator:/etc/fins-simulator/scenarios/none.json       # inject FINS end codes ...
+docker compose -f compose.fins.yaml kill -s HUP fins-simulator     # ... without a restart
+docker compose -f compose.fins.yaml logs edge-gateway | grep -E 'fins_udp|no_value'
+docker compose -f compose.fins.yaml down
+```
+
+Example output, captured from a local run of the gateway with this configuration against the
+simulator:
+
+```text
+industrial/site01/line01/press03/pressure {"asset":"site01.line01.press03","tag":"pressure","value":150.5,"unit":"bar","quality":"GOOD","source_timestamp":null,"edge_timestamp":"2026-12-03T15:32:52.007Z","protocol":"fins_udp"}
+industrial/site01/line01/press03/production_count {"asset":"site01.line01.press03","tag":"production_count","value":65531,"unit":"units","quality":"GOOD","source_timestamp":null,"edge_timestamp":"2026-12-03T15:32:52.007Z","protocol":"fins_udp"}
+industrial/site01/line01/press03/ram_position {"asset":"site01.line01.press03","tag":"ram_position","value":-117500,"unit":"um","quality":"GOOD","source_timestamp":null,"edge_timestamp":"2026-12-03T15:32:52.007Z","protocol":"fins_udp"}
+```
+
+FINS points carry `"protocol": "fins_udp"` and `"source_timestamp": null`. The simulator is a
+test tool built from the project's protocol notes, not evidence of interoperability with a real
+PLC. See [docs/RUNBOOK.md](docs/RUNBOOK.md#19-mvp-4-finsudp-demo-and-simulator).
+
 ## Testing
 
 GitHub Actions builds with GCC and Clang (Debug and Release, warnings as errors) and runs:
@@ -231,10 +264,18 @@ GitHub Actions builds with GCC and Clang (Debug and Release, warnings as errors)
 - the MVP 3 store-and-forward Compose smoke test (`scripts/compose-mvp3-smoke-test.sh`): a
   broker outage stored in the SQLite volume, a gateway recreation during the outage, and a
   replay of every stored message with identical topic and payload, in FIFO order;
-- the Modbus simulator's own tests;
+- the FINS/UDP process-level test (`scripts/fins/process-integration-test.sh`, also a CTest
+  test): the gateway executable, the FINS/UDP PLC simulator and Mosquitto as separate processes,
+  with normal telemetry, every fault family of the simulator, a silent PLC, a PLC restart, a
+  fixed response port, a wrong node number and a host name that moves to another address;
+- the FINS Compose smoke test (`scripts/compose-fins-smoke-test.sh`): payloads and values, an end
+  code fault loaded at runtime, a paused (silent) PLC, a simulator recreated with another IP
+  address, a Mosquitto restart and clean shutdowns;
+- the Modbus and FINS simulators' own tests;
 - the complete test suite under AddressSanitizer + UndefinedBehaviorSanitizer + LeakSanitizer
   and under ThreadSanitizer (`scripts/ci/sanitizer-tests.sh`, third-party-only suppressions);
-- clang-tidy (warnings are errors), clang-format and the simulator's own tests.
+- clang-tidy (warnings are errors), clang-format and the simulator's own tests;
+- the shell scripts: executable bits of everything called by path, and shellcheck.
 
 ## Roadmap
 
@@ -242,7 +283,9 @@ Implemented: OPC UA → MQTT (v0.1.0, MVP 1), Modbus TCP acquisition (v0.2.0, MV
 [docs/MVP2_MODBUS_DESIGN.md](docs/MVP2_MODBUS_DESIGN.md)) and SQLite store-and-forward (v0.3.0,
 MVP 3, experimental pre-release; see
 [docs/MVP3_STORE_AND_FORWARD_DESIGN.md](docs/MVP3_STORE_AND_FORWARD_DESIGN.md)), see
-[CHANGELOG.md](CHANGELOG.md). Planned, not implemented: metrics and observability (MVP 4),
+[CHANGELOG.md](CHANGELOG.md). In progress (unreleased): read-only Omron FINS/UDP acquisition of
+DM words ([docs/MVP4_FINS_DESIGN.md](docs/MVP4_FINS_DESIGN.md),
+`configs/gateway.fins.example.yaml`). Planned, not implemented: metrics and observability (MVP 4),
 ISA-95 asset modeling, TLS/mTLS and Sparkplug B. See
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#8-planned-evolution-not-implemented).
 
@@ -265,11 +308,9 @@ See:
   decisions)
 - [docs/MVP3_PERFORMANCE.md](docs/MVP3_PERFORMANCE.md) (MVP 3 performance and capacity
   measurements, benchmarks)
-- [docs/DEV_ENVIRONMENT.md](docs/DEV_ENVIRONMENT.md) (building without root or GitHub access)
 - [docs/ISSUES.md](docs/ISSUES.md) (MVP 1 backlog and status)
 - [docs/adr/](docs/adr/) (architecture decision records)
 - [docs/references/](docs/references/README.md) (protocol specifications and verified implementation notes; FINS/UDP reference for planned MVP 4)
-- [scripts/alignerr-preflight.sh](scripts/alignerr-preflight.sh) (offline sandbox diagnostics; run with `bash scripts/alignerr-preflight.sh`, does not install packages)
 - [CHANGELOG.md](CHANGELOG.md)
 - [CONTRIBUTING.md](CONTRIBUTING.md)
 

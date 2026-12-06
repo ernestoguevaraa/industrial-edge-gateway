@@ -16,6 +16,7 @@ namespace ieg::runtime::detail {
 // Normalized protocol identifiers published in TelemetryPoint::protocol.
 inline constexpr std::string_view kOpcUaProtocol = "opcua";
 inline constexpr std::string_view kModbusTcpProtocol = "modbus_tcp";
+inline constexpr std::string_view kFinsUdpProtocol = "fins_udp";
 // Source ID of the single OPC UA source configured by the "opcua" section.
 inline constexpr std::string_view kOpcUaSourceId = config::kOpcUaSourceId;
 
@@ -24,7 +25,7 @@ struct ItemBinding
     std::string asset;
     std::string tag;
     std::string unit;
-    // Adapter-native locator: the OPC UA NodeId, or "<asset>/<tag>" for a Modbus point.
+    // Adapter-native locator: the OPC UA NodeId, or "<asset>/<tag>" for a Modbus or FINS point.
     std::string locator;
     std::string protocol;
     // Index of the owning source in ItemTable::sources().
@@ -36,7 +37,7 @@ struct SourceSpec
 {
     std::string source_id;
     std::string protocol;
-    // Endpoint for logs: the OPC UA endpoint URL or "<host>:<port>" of a Modbus device.
+    // Endpoint for logs: the OPC UA endpoint URL or "<host>:<port>" of a Modbus or FINS device.
     std::string target;
     // ItemId == position in this list (0..n-1), so IDs are unique per source only.
     std::vector<acquisition::Item> items;
@@ -47,7 +48,7 @@ struct SourceSpec
 //
 // Sources: the OPC UA source (if configured) first, with item IDs in configuration order (assets
 // in order, then their nodes) exactly as in MVP 1; then one source per Modbus device in
-// configuration order, with item IDs in point order.
+// configuration order, with item IDs in point order; then one source per FINS device, likewise.
 class ItemTable
 {
 public:

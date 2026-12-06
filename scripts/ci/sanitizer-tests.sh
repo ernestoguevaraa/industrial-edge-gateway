@@ -15,7 +15,8 @@
 # Requires IEG_MOSQUITTO, IEG_SIMULATOR_PYTHON and IEG_REQUIRE_INTEGRATION=1, checked first
 # (scripts/ci/check-integration-prereqs.sh), so the integration tests can never be skipped.
 # Every test gets CTEST_TIMEOUT seconds (default 120: about six times the slowest test, 18.6 s,
-# under either sanitizer); CTest kills the whole process tree of a test that times out.
+# under either sanitizer) unless it sets its own TIMEOUT property (fins_process_integration: 300 s);
+# CTest kills the whole process tree of a test that times out.
 set -euo pipefail
 
 mode="${1:?usage: sanitizer-tests.sh asan|tsan [build-dir] [ctest arguments...]}"

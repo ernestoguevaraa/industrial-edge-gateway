@@ -1,0 +1,7 @@
+{
+  "description": "Attributable but malformed responses: every 3rd one truncated by one word, every 5th of the others with 2 trailing bytes",
+  "faults": [
+    {"name": "short", "type": "truncate", "every": 3},
+    {"name": "trailing", "type": "trailing", "extra_bytes": 2, "every": 5}
+  ]
+}

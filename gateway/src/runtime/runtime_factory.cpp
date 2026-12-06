@@ -4,6 +4,7 @@
 #include "ieg/opcua/open62541_client.hpp"
 #include "ieg/persistence/message_store.hpp"
 #include "ieg/runtime/gateway_runtime.hpp"
+#include "runtime/fins_source_factory.hpp"
 #include "runtime/telemetry_mapping.hpp"
 
 #include <spdlog/spdlog.h>
@@ -39,6 +40,11 @@ SourceList make_sources(const config::GatewayConfig& config)
     for (const auto& device : config.modbus.devices) {
         // LibModbusClient is created, used and destroyed on the source's own worker thread.
         sources.push_back(std::make_unique<modbus::ModbusTcpSource>(device));
+    }
+    for (const auto& device : config.fins.devices) {
+        // FinsUdpClient is created, used and destroyed on the source's own worker thread; no
+        // datagram is sent before start().
+        sources.push_back(detail::make_fins_source(device));
     }
     return sources;
 }

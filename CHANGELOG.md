@@ -1,5 +1,93 @@
 # Changelog
 
+## Unreleased — MVP 4 (in progress): Omron FINS/UDP, read-only
+
+Design, status and validation: [docs/MVP4_FINS_DESIGN.md](docs/MVP4_FINS_DESIGN.md).
+
+### Added
+
+- Step 1: read-only Omron FINS/UDP client library. Defaults decided for CJ2: at most 999 words per
+  read and 32,768 DM words (D00000–D32767), lower limits configurable. `gateway_fins_protocol`:
+  10-byte FINS header, Memory Area Read (`01 01`) request for DM words (`0x82`) — the only command
+  that can be encoded — request validation (count, per-read limit, DM area, 16-bit overflow) and
+  response classification (sender, ICF response bit, reversed route, SID, command echo, raw
+  two-byte end code, exact length). `gateway_fins_udp`: `FinsUdpClient` over POSIX UDP (default
+  port 9600), configurable source and destination FINS addresses, per-request timeout, new SID per
+  request, draining of late or duplicate responses. No third-party dependency.
+- Step 2: DM value decoders (`ieg/fins/dm_decoder.hpp`): `bool` (one bit of a DM word),
+  `uint16`, `int16`, `uint32`, `int32`, `float32` with a required explicit word order
+  (`high_word_first` | `low_word_first`) and optional scale, with the Modbus decoder's value
+  conventions; NaN/infinity and non-finite scaled values are rejected; point options and DM range
+  are validated at configuration time. Retry/backoff policy (`ieg/fins/retry_policy.hpp`):
+  failure classes and actions per error kind, bounded immediate retries (default: one, only after
+  a timeout, 100 ms pause, new SID per attempt), no end code retried unless an operator rule
+  (`{mask, value}`) lists it, cross-cycle backoff after consecutive failed cycles (default: after 3,
+  1 s doubling up to 60 s, never faster than the poll interval), and an interruptible retrying
+  read. Every nonzero end code remains a failed read with the raw 16-bit code kept.
+- Step 3: `OmronFinsSource` (`ieg/fins/omron_fins_source.hpp`, target `gateway_fins_source`), an
+  `IAcquisitionSource` for one PLC.
+  Groups the requested DM points into Memory Area Read blocks (contiguous/overlapping words,
+  optional `max_gap_words`, at most `max_words_per_read`), polls them on a fixed grid on one
+  worker thread, applies the retry policy per block, reports Good values or Bad updates without
+  value (`native_status` = raw end code for PLC-reported failures; diagnostics such as `timeout`,
+  `fins_end_code_0x1234`, `decode_non_finite_value`), ends a cycle when the PLC does not answer,
+  reopens the client after socket failures, backs off after consecutive failed cycles, and
+  reports Connecting/Connected/Disconnected transitions (Connected = the PLC answered).
+- Step 4: **`fins:` configuration section and runtime integration.** Each `fins.devices` entry
+  (`source_id`, `host`, `port`, `local_port`, `plc`/`gateway` FINS node addresses, timing, DM
+  limits, `max_gap_words`, `retry`, `points` with `dm_address`, `type`, `word_order`, `bit`,
+  `scale`) becomes one `OmronFinsSource`; configurations may combine OPC UA, Modbus TCP and FINS
+  in any way (at least one source). Published points carry `"protocol": "fins_udp"` and no source
+  timestamp; failed reads are counted per item with the raw end code as `last_status`. Example:
+  `configs/gateway.fins.example.yaml`; troubleshooting: `docs/RUNBOOK.md`. Existing configurations
+  are unaffected.
+- Step 5: **FINS/UDP PLC simulator, Compose demo and process-level tests.** `fins-simulator/`:
+  a Python standard-library FINS/UDP server answering Memory Area Read (`01 01`) of DM words like a
+  CJ2 Ethernet port (read-only: every other command gets an end code and never changes memory),
+  with a deterministic press model (D29001..D29013, every gateway data type, both word orders),
+  configurable PLC address, DM limits and fixed response port, JSON fault scenarios reloadable
+  with SIGHUP (lost, late, duplicated, misrouted, malformed responses, end codes, memory
+  overrides, frozen values), a read-only probe and a FINS health check; 205 pytest tests.
+  `compose.fins.yaml` with `configs/gateway.fins.demo.yaml` and its smoke test
+  (`scripts/compose-fins-smoke-test.sh`). `scripts/fins/process-integration-test.sh` (CTest
+  `fins_process_integration`): the gateway executable, the simulator and Mosquitto as separate
+  processes, covering normal telemetry, every fault family, silent PLC, PLC restart, fixed
+  response port, wrong node and a host name that moves to another address. CI: jobs
+  `fins-simulator` and `compose-demo-fins`; `mosquitto-clients` in the build and sanitizer jobs.
+  Findings: docs/MVP4_FINS_DESIGN.md §14.
+- Standalone build of the FINS module without FetchContent or third-party packages
+  (`standalone/fins/`, `scripts/fins/standalone-check.sh`, optionally with no network at all via
+  `scripts/fins/offline-exec.sh`); the module is also part of the main build and its CTest suite
+  (label `fins`, including an include-whitelist dependency guard).
+- CI job `scripts`: every script under `scripts/` and `bench/` with a shebang must be committed
+  executable, all tracked shell scripts pass shellcheck (warning level), and actionlint checks
+  the workflow. The FINS process-level test uploads its logs when a build or sanitizer job
+  fails. The `fins-simulator` job has a time limit and stops waiting for the image's health
+  check as soon as the container is no longer running.
+
+### Fixed
+
+- FINS simulator: Docker's health probes went through the fault rules, so they consumed a
+  scenario (e.g. all ten faults of `misrouted.json` during `docker compose up --wait`, before the
+  gateway started) and could fail because of it. Requests of the health check node
+  (`FINS_SIM_HEALTHCHECK_NODE`, automatically 254) are now never faulted and not counted by the
+  rules.
+- FINS process-level test: the address-change phase no longer needs user namespaces (which
+  Ubuntu 24.04 may restrict, turning the phase into a skip in CI); it resolves the PLC's name
+  through a test-only `LD_PRELOAD` library and always runs.
+- FINS Compose smoke test: the simulator's logs from before its recreation are kept and checked
+  too, and the placeholder container is removed when the test fails.
+- FINS: a PLC whose host name starts pointing to another address while the gateway runs (a
+  replaced device, a recreated container) was polled at the old address indefinitely, because
+  the name was resolved only when the socket was opened (at start and after socket errors).
+  `OmronFinsSource` now reopens the client, resolving the name again, before every poll once
+  three consecutive polls got no answer (`FinsSourceOptions::reopen_after_unanswered_cycles`;
+  end codes and malformed responses are answers and never cause a reopen).
+- Scripts called by path (CI steps, `sanitizer-tests.sh`, `standalone-check.sh --offline`, the
+  benchmarks) lacked the executable bit and failed with exit code 126.
+- `scripts/compose-smoke-test.sh`: a payload mismatch crashed the validator with a Python
+  `KeyError`/`NameError` (shell quoting) instead of reporting the mismatch.
+
 ## v0.3.0 — MVP 3: SQLite store-and-forward (experimental pre-release)
 
 Release notes and upgrade guide: [RELEASE_NOTES_v0.3.0.md](RELEASE_NOTES_v0.3.0.md). Design,
@@ -54,7 +142,6 @@ operation: [docs/RUNBOOK.md](docs/RUNBOOK.md) section 18; measurements:
   store, factory tests, batch-enqueue and quarantine tests, configuration tests, Mosquitto tests of
   `publish_encoded()`, and end-to-end tests across a broker outage (through a TCP proxy) and a
   gateway restart.
-- `docs/DEV_ENVIRONMENT.md`: a build and test environment without root or GitHub access.
 - Build prerequisite: `libsqlite3-dev` (SQLite >= 3.35, checked by CMake).
 - CI: AddressSanitizer + UndefinedBehaviorSanitizer + LeakSanitizer and ThreadSanitizer jobs over
   the complete test suite (`scripts/ci/sanitizer-tests.sh`, reproducible locally; TSan
